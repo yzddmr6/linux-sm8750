@@ -1303,7 +1303,13 @@ stop_link:
 	 * power off only if device supports PME from D3cold and Vaux is
 	 * not supported.
 	 */
-	pci->pp.skip_pwrctrl_off = pme_capable;
+	/*
+	 * On piano, leaving the WCN7860 powered across system suspend lets it
+	 * keep running while the link and SMMU are torn down; its WMI channel
+	 * then never recovers.  Always use the existing pwrctrl power-off/on
+	 * sequence so the chip cold-boots on resume.
+	 */
+	pci->pp.skip_pwrctrl_off = false;
 	dw_pcie_stop_link(pci);
 	if (pci->pp.ops->deinit)
 		pci->pp.ops->deinit(&pci->pp);
