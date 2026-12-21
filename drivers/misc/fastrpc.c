@@ -326,7 +326,6 @@ struct fastrpc_channel_ctx {
 	bool poll_mode_supported;
 	/* Per-channel sequence counter; incremented on every context allocation */
 	atomic_t ctx_seq;
-	u64 dma_mask;
 	const struct fastrpc_soc_data *soc_data;
 };
 
@@ -2569,6 +2568,14 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		return -EINVAL;
 	}
 
+	/* Reserved memory setup checks the coherent limit immediately.
+	 * Use device-owned mask storage so failed probe cannot leave a
+	 * pointer into the released channel context.
+	 */
+	err = dma_coerce_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+	if (err)
+		return dev_err_probe(rdev, err, "cannot set 32-bit DMA mask\n");
+
 	if (devm_of_reserved_mem_device_init(rdev))
 		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
 
@@ -2631,8 +2638,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	kref_init(&data->refcount);
 	atomic_set(&data->ctx_seq, 0);
 
-	rdev->dma_mask = &data->dma_mask;
-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
 	spin_lock_init(&data->lock);
