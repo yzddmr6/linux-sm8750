@@ -15533,22 +15533,20 @@ static struct ath12k_hw *ath12k_mac_hw_allocate(struct ath12k_hw_group *ag,
 
 void ath12k_mac_destroy(struct ath12k_hw_group *ag)
 {
-	struct ath12k_pdev *pdev;
-	struct ath12k_base *ab = ag->ab[0];
-	int i, j;
+	struct ath12k_base *ab;
 	struct ath12k_hw *ah;
+	int i, j;
 
+	/* Invalidate every published radio pointer before freeing the
+	 * hardware, even if firmware no longer reports every radio.
+	 */
 	for (i = 0; i < ag->num_devices; i++) {
 		ab = ag->ab[i];
 		if (!ab)
 			continue;
 
-		for (j = 0; j < ab->num_radios; j++) {
-			pdev = &ab->pdevs[j];
-			if (!pdev->ar)
-				continue;
-			pdev->ar = NULL;
-		}
+		for (j = 0; j < ARRAY_SIZE(ab->pdevs); j++)
+			ab->pdevs[j].ar = NULL;
 	}
 
 	for (i = 0; i < ag->num_hw; i++) {
@@ -15666,15 +15664,7 @@ int ath12k_mac_allocate(struct ath12k_hw_group *ag)
 	return 0;
 
 err:
-	for (i = i - 1; i >= 0; i--) {
-		ah = ath12k_ag_to_ah(ag, i);
-		if (!ah)
-			continue;
-
-		ath12k_mac_hw_destroy(ah);
-		ath12k_ag_set_ah(ag, i, NULL);
-	}
-
+	ath12k_mac_destroy(ag);
 	return ret;
 }
 

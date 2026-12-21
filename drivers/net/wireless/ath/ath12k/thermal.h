@@ -32,12 +32,13 @@ struct ath12k_thermal {
 	struct thermal_cooling_device *cdev;
 	/* Serialize thermal operations and hwmon reads */
 	struct mutex lock;
+	bool hwmon_suspended;
 	u32 throttle_state;
 };
 
 #if IS_REACHABLE(CONFIG_THERMAL)
 int ath12k_thermal_register(struct ath12k_base *ab);
-void ath12k_thermal_unregister(struct ath12k_base *ab);
+void ath12k_thermal_unregister(struct ath12k_base *ab, bool keep_hwmon);
 void ath12k_thermal_event_temperature(struct ath12k *ar, int temperature);
 int ath12k_thermal_throttling_config_default(struct ath12k *ar);
 void ath12k_thermal_init_configs(struct ath12k *ar);
@@ -48,7 +49,7 @@ static inline int ath12k_thermal_register(struct ath12k_base *ab)
 	return 0;
 }
 
-static inline void ath12k_thermal_unregister(struct ath12k_base *ab)
+static inline void ath12k_thermal_unregister(struct ath12k_base *ab, bool keep_hwmon)
 {
 }
 

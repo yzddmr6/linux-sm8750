@@ -1257,6 +1257,7 @@ int ath12k_core_qmi_firmware_ready(struct ath12k_base *ab);
 void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag);
 int ath12k_core_pre_init(struct ath12k_base *ab);
 int ath12k_core_init(struct ath12k_base *ath12k);
+bool ath12k_core_quiesce_for_remove(struct ath12k_base *ab);
 void ath12k_core_deinit(struct ath12k_base *ath12k);
 struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
 				      enum ath12k_bus bus);

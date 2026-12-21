@@ -153,7 +153,8 @@ static ssize_t ath12k_thermal_temp_show(struct device *dev,
 
 	guard(wiphy)(ath12k_ar_to_hw(ar)->wiphy);
 
-	if (ar->ah->state != ATH12K_HW_STATE_ON)
+	guard(mutex)(&ar->thermal.lock);
+	if (ar->ah->state != ATH12K_HW_STATE_ON || ar->thermal.hwmon_suspended)
 		return -ENETDOWN;
 
 	reinit_completion(&ar->thermal.wmi_sync);
@@ -229,6 +230,14 @@ static int ath12k_thermal_setup_radio(struct ath12k_base *ab, int i)
 		goto unregister_cdev;
 	}
 
+	if (ar->thermal.hwmon_dev) {
+		guard(mutex)(&ar->thermal.lock);
+
+		ar->thermal.hwmon_suspended = false;
+		return 0;
+	}
+
+	ar->thermal.hwmon_suspended = false;
 	ar->thermal.hwmon_dev =
 		hwmon_device_register_with_groups(&ar->ah->hw->wiphy->dev,
 						  "ath12k_hwmon", ar,
@@ -251,17 +260,30 @@ unregister_cdev:
 	return ret;
 }
 
-static void ath12k_thermal_cleanup_radio(struct ath12k_base *ab, int i)
+static void ath12k_thermal_cleanup_radio(struct ath12k_base *ab, int i,
+					 bool keep_hwmon)
 {
 	char pdev_name[20];
 	struct ath12k *ar;
 
 	ar = ab->pdevs[i].ar;
-	if (!ar || !ar->thermal.cdev)
+	if (!ar)
 		return;
 
-	hwmon_device_unregister(ar->thermal.hwmon_dev);
-	ar->thermal.hwmon_dev = NULL;
+	if (ar->thermal.hwmon_dev) {
+		if (keep_hwmon) {
+			/* Drain readers before WMI teardown. */
+			guard(mutex)(&ar->thermal.lock);
+
+			ar->thermal.hwmon_suspended = true;
+		} else {
+			hwmon_device_unregister(ar->thermal.hwmon_dev);
+			ar->thermal.hwmon_dev = NULL;
+		}
+	}
+
+	if (!ar->thermal.cdev)
+		return;
 
 	scnprintf(pdev_name, sizeof(pdev_name), "cooling_device%u",
 		  ar->hw_link_id);
@@ -287,18 +309,21 @@ int ath12k_thermal_register(struct ath12k_base *ab)
 	return 0;
 out:
 	for (i--; i >= 0; i--)
-		ath12k_thermal_cleanup_radio(ab, i);
+		ath12k_thermal_cleanup_radio(ab, i, false);
 
 	return ret;
 }
 
-void ath12k_thermal_unregister(struct ath12k_base *ab)
+void ath12k_thermal_unregister(struct ath12k_base *ab, bool keep_hwmon)
 {
 	int i;
 
 	if (!IS_REACHABLE(CONFIG_HWMON))
 		return;
 
-	for (i = 0; i < ab->num_radios; i++)
-		ath12k_thermal_cleanup_radio(ab, i);
+	/* Firmware may have reset num_radios before an incomplete replay
+	 * of the PHY capabilities. The allocated radios still own hwmon.
+	 */
+	for (i = 0; i < ARRAY_SIZE(ab->pdevs); i++)
+		ath12k_thermal_cleanup_radio(ab, i, keep_hwmon);
 }
