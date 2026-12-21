@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/of.h>
 #include <linux/pci.h>
 
 #include "../pci.h"
@@ -169,6 +170,9 @@ static int ath12k_wifi7_pci_probe(struct pci_dev *pdev,
 		switch (soc_hw_version_major) {
 		case ATH12K_PCI_W7_SOC_HW_VERSION_2:
 			ab->hw_rev = ATH12K_HW_WCN7860_HW20;
+			/* Only verified with host-controlled WLAN power on Erhai. */
+			if (of_machine_is_compatible("oneplus,erhai"))
+				set_bit(ATH12K_PCI_FLAG_M3_BEFORE_RESET, &ab_pci->flags);
 			break;
 		default:
 			dev_err(&pdev->dev,

@@ -94,6 +94,10 @@ enum ath12k_pci_flags {
 	ATH12K_PCI_ASPM_RESTORE,
 	ATH12K_PCI_FLAG_MULTI_MSI_VECTORS,
 	ATH12K_PCI_FLAG_POWER_CYCLE,
+	ATH12K_PCI_FLAG_M3_BEFORE_RESET,
+	ATH12K_PCI_FLAG_PM_TRANSITION,
+	ATH12K_PCI_FLAG_PM_FAILED,
+	ATH12K_PCI_FLAG_RESET_PENDING,
 };
 
 struct ath12k_pci_ops {
@@ -174,7 +178,7 @@ int ath12k_pci_hif_resume(struct ath12k_base *ab);
 void ath12k_pci_stop(struct ath12k_base *ab);
 int ath12k_pci_start(struct ath12k_base *ab);
 int ath12k_pci_power_up(struct ath12k_base *ab);
-void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend);
+int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend);
 int ath12k_pci_register_driver(const enum ath12k_device_family device_id,
 			       struct ath12k_pci_driver *driver);
 void ath12k_pci_unregister_driver(const enum ath12k_device_family device_id);

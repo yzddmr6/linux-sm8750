@@ -8,6 +8,7 @@
 #include <linux/interrupt.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
 
@@ -733,24 +734,26 @@ static void ath12k_pci_ce_irqs_enable(struct ath12k_base *ab)
 	}
 }
 
-static void ath12k_pci_msi_config(struct ath12k_pci *ab_pci, bool enable)
+static int ath12k_pci_msi_config(struct ath12k_pci *ab_pci, bool enable)
 {
 	struct pci_dev *dev = ab_pci->pdev;
 	u16 control;
 
-	pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control);
+	if (pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control) ||
+	    control == 0xffff)
+		return -EIO;
 
 	if (enable)
 		control |= PCI_MSI_FLAGS_ENABLE;
 	else
 		control &= ~PCI_MSI_FLAGS_ENABLE;
 
-	pci_write_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, control);
-}
+	if (pci_write_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, control) ||
+	    pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control) ||
+	    control == 0xffff || !!(control & PCI_MSI_FLAGS_ENABLE) != enable)
+		return -EIO;
 
-static void ath12k_pci_msi_enable(struct ath12k_pci *ab_pci)
-{
-	ath12k_pci_msi_config(ab_pci, true);
+	return 0;
 }
 
 static void ath12k_pci_msi_disable(struct ath12k_pci *ab_pci)
@@ -1349,6 +1352,9 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 	void *buf;
 	u32 dump_seg_sz[FW_CRASH_DUMP_TYPE_MAX] = {};
 
+	if (test_bit(ATH12K_PCI_FLAG_PM_FAILED, &ab_pci->flags))
+		return;
+
 	ath12k_mhi_coredump(mhi_ctrl, false);
 
 	len = ath12k_pci_coredump_calculate_size(ab, dump_seg_sz);
@@ -1497,12 +1503,161 @@ static int ath12k_pci_power_cycle(struct ath12k_pci *ab_pci, bool dev_locked)
 	return 0;
 }
 
+static bool ath12k_pci_defer_reset(struct ath12k_pci *ar)
+{
+	struct pci_dev *bridge = pci_upstream_bridge(ar->pdev);
+
+	/* A wake-enabled port can retain power even without WoWLAN. */
+	return test_bit(ATH12K_PCI_FLAG_M3_BEFORE_RESET, &ar->flags) &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	       bridge && !device_may_wakeup(&bridge->dev) &&
+	       !device_may_wakeup(&ar->pdev->dev);
+}
+
+static int ath12k_pci_set_master(struct pci_dev *pdev, bool enable)
+{
+	u16 cmd;
+
+	if (enable)
+		pci_set_master(pdev);
+	else
+		pci_clear_master(pdev);
+
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == 0xffff ||
+	    !!(cmd & PCI_COMMAND_MASTER) != enable)
+		return -EIO;
+
+	return 0;
+}
+
+/* Don't touch the BAR or unmap DMA after an ambiguous MHI transition.
+ * The recovery worker must reset the function before reusing it.
+ */
+static int ath12k_pci_pm_fail(struct ath12k_pci *ar, int err)
+{
+	set_bit(ATH12K_PCI_FLAG_PM_FAILED, &ar->flags);
+	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ar->flags);
+	if (!pci_channel_offline(ar->pdev)) {
+		if (ath12k_pci_set_master(ar->pdev, false))
+			pci_warn(ar->pdev, "could not verify DMA stop\n");
+		if (ath12k_pci_msi_config(ar, false))
+			pci_warn(ar->pdev, "could not mask MSI\n");
+	}
+
+	return err == -EBUSY ? -EIO : err;
+}
+
+static int ath12k_pci_prepare_m3(struct ath12k_pci *ar)
+{
+	struct pci_dev *pdev = ar->pdev;
+	int ret;
+
+	if (!ath12k_mhi_can_suspend(ar) || !pdev->is_busmaster ||
+	    pdev->current_state != PCI_D0 || pci_channel_offline(pdev))
+		return ath12k_pci_pm_fail(ar, -EIO);
+
+	/* Resetting the target now would prevent it from acknowledging
+	 * PME_Turn_Off. Enter M3 with event IRQs available, then quiesce
+	 * DMA while keeping the rings mapped across the PCI transition.
+	 */
+	ret = ath12k_mhi_suspend(ar);
+	if (ret == -EBUSY)
+		return ret;
+	if (ret)
+		return ath12k_pci_pm_fail(ar, ret);
+
+	ret = ath12k_pci_set_master(pdev, false);
+	if (ret)
+		return ath12k_pci_pm_fail(ar, ret);
+
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		ret = ath12k_pci_set_master(pdev, true);
+		if (!ret)
+			ret = ath12k_mhi_resume(ar);
+		if (ret)
+			return ath12k_pci_pm_fail(ar, ret);
+		return -EBUSY;
+	}
+
+	ret = ath12k_pci_msi_config(ar, false);
+	if (ret)
+		return ath12k_pci_pm_fail(ar, ret);
+
+	return 0;
+}
+
+static int ath12k_pci_finish_m3(struct ath12k_pci *ar)
+{
+	struct pci_dev *pdev = ar->pdev;
+	u16 cmd;
+	int ret;
+
+	/* A late abort can leave the endpoint in M3 without a PCI reset. */
+	if (pdev->current_state != PCI_D0 || pci_channel_offline(pdev) ||
+	    pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
+	    cmd == 0xffff || !(cmd & PCI_COMMAND_MEMORY) ||
+	    (cmd & PCI_COMMAND_MASTER))
+		return -ENODEV;
+
+	switch (mhi_get_mhi_state(ar->mhi_ctrl)) {
+	case MHI_STATE_RESET:
+	case MHI_STATE_READY:
+	case MHI_STATE_BHI:
+		ath12k_mhi_reset_context(ar);
+		break;
+	case MHI_STATE_M3:
+		ret = ath12k_pci_set_master(pdev, true);
+		if (ret)
+			return ret;
+		ret = ath12k_pci_msi_config(ar, true);
+		if (ret)
+			return ret;
+		ret = ath12k_mhi_resume(ar);
+		if (ret)
+			return ret;
+
+		/* QRTR has already stopped its channels. Complete the
+		 * usual firmware restart before the client resumes.
+		 */
+		ath12k_pci_force_wake(ar->ab);
+		ret = ath12k_pci_msi_config(ar, false);
+		if (ret)
+			return ret;
+		ath12k_mhi_stop(ar, true);
+		clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ar->flags);
+		ath12k_pci_sw_reset(ar->ab, false);
+		break;
+	default:
+		return -EIO;
+	}
+
+	return 0;
+}
+
 int ath12k_pci_power_up(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	bool failed = test_bit(ATH12K_PCI_FLAG_PM_FAILED, &ab_pci->flags);
+	bool m3 = test_bit(ATH12K_PCI_FLAG_PM_TRANSITION, &ab_pci->flags);
 	int ret;
 
-	if (test_and_clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags)) {
+	if (failed) {
+		/* Never retry BAR access after an unsuccessful function reset. */
+		clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags);
+		ret = ath12k_pci_power_cycle(ab_pci, false);
+		if (ret)
+			return ret;
+		if (pci_channel_offline(ab_pci->pdev) ||
+		    ath12k_pci_set_master(ab_pci->pdev, false))
+			return -EIO;
+		ath12k_mhi_reset_context(ab_pci);
+	} else if (m3) {
+		if (test_bit(ATH12K_PCI_FLAG_RESET_PENDING, &ab_pci->flags))
+			return ath12k_pci_pm_fail(ab_pci, -EIO);
+		ret = ath12k_pci_finish_m3(ab_pci);
+		if (ret)
+			return ath12k_pci_pm_fail(ab_pci, ret);
+	} else if (test_and_clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags)) {
 		ret = ath12k_pci_power_cycle(ab_pci, false);
 		/* A device whose reset failed half way must not be accessed */
 		if (ret && ret != -EAGAIN)
@@ -1512,13 +1667,20 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, true);
+	if (failed || m3) {
+		ret = ath12k_pci_set_master(ab_pci->pdev, true);
+		if (ret)
+			return ath12k_pci_pm_fail(ab_pci, ret);
+	}
 
 	/* Disable ASPM during firmware download due to problems switching
 	 * to AMSS state.
 	 */
 	ath12k_pci_aspm_disable(ab_pci);
 
-	ath12k_pci_msi_enable(ab_pci);
+	ret = ath12k_pci_msi_config(ab_pci, true);
+	if (ret && (failed || m3))
+		return ath12k_pci_pm_fail(ab_pci, ret);
 
 	if (ath12k_fw_feature_supported(ab, ATH12K_FW_FEATURE_MULTI_QRTR_ID))
 		ath12k_pci_update_qrtr_node_id(ab);
@@ -1526,8 +1688,13 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	ret = ath12k_mhi_start(ab_pci);
 	if (ret) {
 		ath12k_err(ab, "failed to start mhi: %d\n", ret);
+		if (failed || m3)
+			return ath12k_pci_pm_fail(ab_pci, ret);
 		return ret;
 	}
+
+	if (failed)
+		clear_bit(ATH12K_PCI_FLAG_PM_FAILED, &ab_pci->flags);
 
 	if (ab->static_window_map)
 		ath12k_pci_select_static_window(ab_pci);
@@ -1535,7 +1702,7 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	return 0;
 }
 
-void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
@@ -1546,19 +1713,45 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	if (!is_suspend)
 		set_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags);
 
+	if (test_bit(ATH12K_PCI_FLAG_PM_FAILED, &ab_pci->flags)) {
+		/* Recovery will reset the function before retiring the rings.
+		 * On removal no subsequent power_up will perform that cleanup.
+		 */
+		if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+		    !ath12k_pci_power_cycle(ab_pci, true)) {
+			clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags);
+			ath12k_mhi_reset_context(ab_pci);
+		}
+		return -EIO;
+	}
+
 	/* Calibration powers up MHI before mission-mode CE setup. */
 	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    !test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
-		return;
+		return 0;
 
 	/* restore aspm in case firmware bootup fails */
 	ath12k_pci_aspm_restore(ab_pci);
+
+	if (is_suspend && ath12k_pci_defer_reset(ab_pci)) {
+		scoped_guard(spinlock_irqsave, &ab->base_lock) {
+			if (READ_ONCE(ab->is_reset) ||
+			    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+				return -EBUSY;
+
+			set_bit(ATH12K_PCI_FLAG_PM_TRANSITION, &ab_pci->flags);
+		}
+
+		return ath12k_pci_prepare_m3(ab_pci);
+	}
 
 	ath12k_pci_force_wake(ab_pci->ab);
 	ath12k_pci_msi_disable(ab_pci);
 	ath12k_mhi_stop(ab_pci, is_suspend);
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, false);
+
+	return 0;
 }
 
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {
@@ -1882,7 +2075,33 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 	return ret;
 }
 
+/* Defer recovery until the PM core has finished with the MHI children.
+ * A failed suspend_late also reaches complete, without resume_early.
+ */
+static void ath12k_pci_pm_complete(struct device *dev)
+{
+	struct ath12k_base *ab = dev_get_drvdata(dev);
+	struct ath12k_pci *ar = ath12k_pci_priv(ab);
+
+	if (!test_bit(ATH12K_PCI_FLAG_PM_TRANSITION, &ar->flags))
+		return;
+
+	guard(spinlock_irqsave)(&ab->base_lock);
+
+	if (!test_and_clear_bit(ATH12K_PCI_FLAG_PM_TRANSITION, &ar->flags) ||
+	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+
+	if (test_and_clear_bit(ATH12K_PCI_FLAG_RESET_PENDING, &ar->flags) ||
+	    test_bit(ATH12K_PCI_FLAG_PM_FAILED, &ar->flags)) {
+		set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+		queue_work(ab->workqueue_aux, &ab->reset_work);
+	}
+}
+
 static const struct dev_pm_ops __maybe_unused ath12k_pci_pm_ops = {
+	.complete = ath12k_pci_pm_complete,
 	SET_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend,
 				ath12k_pci_pm_resume)
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend_late,

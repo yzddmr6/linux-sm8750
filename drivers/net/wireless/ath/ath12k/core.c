@@ -179,25 +179,16 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 		wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 	}
 
-	/* PM framework skips suspend_late/resume_early callbacks
-	 * if other devices report errors in their suspend callbacks.
-	 * However ath12k_core_resume() would still be called because
-	 * here we return success thus kernel put us on dpm_suspended_list.
-	 * Since we won't go through a power down/up cycle, there is
-	 * no chance to call complete(&ab->restart_completed) in
-	 * ath12k_core_restart(), making ath12k_core_resume() timeout.
-	 * So call it here to avoid this issue. This also works in case
-	 * no error happens thus suspend_late/resume_early get called,
-	 * because it will be reinitialized in ath12k_core_resume_early().
-	 */
-	complete(&ab->restart_completed);
-
 	return 0;
 }
 EXPORT_SYMBOL(ath12k_core_suspend);
 
 int ath12k_core_suspend_late(struct ath12k_base *ab)
 {
+	bool ce_enabled, irq_enabled;
+#ifdef CONFIG_ACPI
+	bool acpi_started = ab->acpi.started;
+#endif
 	int ret;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
@@ -205,13 +196,28 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 		return ret;
 
 	ath12k_acpi_stop(ab);
-
+	ce_enabled = test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	irq_enabled = test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ath12k_hif_power_down(ab, true);
+	ret = ath12k_hif_power_down(ab, true);
+	if (ret != -EBUSY)
+		return ret;
 
-	return 0;
+	/* A failed suspend_late is not paired with resume_early. Only
+	 * -EBUSY guarantees the HIF was left in its original state.
+	 */
+	if (ce_enabled)
+		ath12k_hif_ce_irq_enable(ab);
+	if (irq_enabled)
+		ath12k_hif_irq_enable(ab);
+#ifdef CONFIG_ACPI
+	if (acpi_started && ath12k_acpi_start(ab))
+		ath12k_warn(ab, "failed to restore ACPI on suspend abort\n");
+#endif
+
+	return ret;
 }
 EXPORT_SYMBOL(ath12k_core_suspend_late);
 
@@ -226,8 +232,11 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 	reinit_completion(&ab->restart_completed);
 	WRITE_ONCE(ab->resuming, true);
 	ret = ath12k_hif_power_up(ab);
-	if (ret)
+	if (ret) {
+		/* No firmware restart is pending on a synchronous failure. */
+		WRITE_ONCE(ab->resuming, false);
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+	}
 
 	return ret;
 }
@@ -241,6 +250,10 @@ int ath12k_core_resume(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	/* An aborted suspend can skip resume_early entirely. */
+	if (!READ_ONCE(ab->resuming))
+		return 0;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
