@@ -638,6 +638,18 @@ static const struct drm_display_mode csot_xn242_modes[] = {
 		.type = DRM_MODE_TYPE_DRIVER,
 	},
 	{
+		.clock = (1696 + 34 + 16 + 20) * 2 * (2400 + 26 + 2 + 52) * 144 / 1000,
+		.hdisplay = 1696 * 2,
+		.hsync_start = (1696 + 34) * 2,
+		.hsync_end = (1696 + 34 + 16) * 2,
+		.htotal = (1696 + 34 + 16 + 20) * 2,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 26,
+		.vsync_end = 2400 + 26 + 2,
+		.vtotal = 2400 + 26 + 2 + 52,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
 		.clock = (1696 + 210 + 80 + 160) * 2 * (2400 + 26 + 2 + 52) * 90 / 1000,
 		.hdisplay = 1696 * 2,
 		.hsync_start = (1696 + 210) * 2,
