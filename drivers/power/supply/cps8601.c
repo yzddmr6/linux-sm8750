@@ -35,6 +35,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
+#include <linux/hex.h>
+#include <linux/jiffies.h>
+#include <linux/kstrtox.h>
 #include <linux/suspend.h>
 #include <linux/delay.h>
 #include <linux/completion.h>
@@ -158,6 +161,16 @@ MODULE_PARM_DESC(fw_project_id,
 /* chg status anomalies (reg 0x3e) */
 #define CPS8601_CHG_ERR_MASK		0xec0
 
+/* GP_3 gates the transmitter, not the MCU or its detach interrupt. */
+#define CPS8601_RECHARGE_SOC		90
+#define CPS8601_CHARGE_LIMIT_MS		(120 * 60 * 1000)
+
+enum cps8601_charge_state {
+	CPS8601_ALLOWED,
+	CPS8601_FULL,
+	CPS8601_TIMED_OUT,
+};
+
 struct cps8601 {
 	struct i2c_client	*client;
 	struct regmap		*regmap;
@@ -165,6 +178,11 @@ struct cps8601 {
 	struct regmap		*progmap;
 	struct mutex		prog_lock;
 	struct mutex		io_lock;
+	/* IRQ must not take io_lock: scan/quiesce hold it across free_irq(). */
+	struct mutex		charge_lock;
+	struct delayed_work	charge_timeout;
+	unsigned long		charge_deadline;
+	enum cps8601_charge_state charge_state;
 	struct device		*dev;
 
 	struct gpio_desc	*int_gpiod;
@@ -860,6 +878,60 @@ static void cps8601_pen_address(struct cps8601 *chip, const u8 *frame)
 		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
 }
 
+/* Serialized with RX events and rx_soc_store() by charge_lock. */
+static void cps8601_start_charge(struct cps8601 *chip)
+{
+	unsigned long delay = msecs_to_jiffies(CPS8601_CHARGE_LIMIT_MS);
+
+	chip->charge_state = CPS8601_ALLOWED;
+	chip->charge_deadline = jiffies + delay;
+	mod_delayed_work(system_percpu_wq, &chip->charge_timeout, delay);
+	gpiod_set_value(chip->off_state_gpiod, 0);
+}
+
+static void cps8601_charge_timeout(struct work_struct *work)
+{
+	struct cps8601 *chip = container_of(to_delayed_work(work), struct cps8601,
+					    charge_timeout);
+
+	guard(mutex)(&chip->charge_lock);
+	/* An old expiry can race a detach and a new charging session. */
+	if (!chip->present || chip->charge_state != CPS8601_ALLOWED ||
+	    time_before(jiffies, chip->charge_deadline) ||
+	    READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
+		return;
+
+	chip->charge_state = CPS8601_TIMED_OUT;
+	gpiod_set_value(chip->off_state_gpiod, 1);
+	dev_warn(chip->dev, "pen charge timeout\n");
+}
+
+static void cps8601_report_soc(struct cps8601 *chip, u8 soc)
+{
+	if (soc > 100 || chip->pen_soc == soc)
+		return;
+
+	WRITE_ONCE(chip->pen_soc, soc);
+	if (soc == 100 && chip->charge_state == CPS8601_ALLOWED) {
+		chip->charge_state = CPS8601_FULL;
+		cancel_delayed_work(&chip->charge_timeout);
+		gpiod_set_value(chip->off_state_gpiod, 1);
+		dev_info(chip->dev, "pen full\n");
+	} else {
+		dev_dbg(chip->dev, "pen soc %u%%\n", soc);
+	}
+}
+
+static void cps8601_detach(struct cps8601 *chip)
+{
+	cancel_delayed_work(&chip->charge_timeout);
+	WRITE_ONCE(chip->present, false);
+	WRITE_ONCE(chip->pen_soc, -1);
+	cps8601_forget_pen(chip);
+	chip->charge_state = CPS8601_ALLOWED;
+	gpiod_set_value(chip->off_state_gpiod, 0);
+}
+
 static void cps8601_handle_rx_frame(struct cps8601 *chip)
 {
 	u8 frame[11];
@@ -873,15 +945,10 @@ static void cps8601_handle_rx_frame(struct cps8601 *chip)
 		frame[i] = v;
 	}
 
-	if (frame[0] == 0x28 && frame[1] == 0x17) {
-		chip->pen_soc = frame[2];
-		if (chip->pen_soc >= 100)
-			dev_info(chip->dev, "pen full\n");
-		else
-			dev_info(chip->dev, "pen soc %d%%\n", chip->pen_soc);
-	} else if (frame[0] == 0x48) {
+	if (frame[0] == 0x28 && frame[1] == 0x17)
+		cps8601_report_soc(chip, frame[2]);
+	else if (frame[0] == 0x48)
 		cps8601_pen_address(chip, frame);
-	}
 }
 
 /* RX_ATTACH runs in hard/atomic context but the 10 V rail request sleeps
@@ -893,6 +960,29 @@ static void cps8601_attach_work(struct work_struct *work)
 
 	if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing))
 		cps8601_hboost_req(chip, CPS8601_HBOOST_ATTACH_CODE);
+}
+
+static void cps8601_rx_event(struct cps8601 *chip, u16 active)
+{
+	/* A frame latched with removal belongs to the old pen. */
+	guard(mutex)(&chip->charge_lock);
+	if (active & CPS8601_IRQ_RX_DETACH) {
+		cps8601_detach(chip);
+		dev_info(chip->dev, "pen removed\n");
+	}
+	if ((active & CPS8601_IRQ_RX_ATTACH) && !chip->present) {
+		u16 width = 0;
+
+		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
+		cps8601_forget_pen(chip);
+		WRITE_ONCE(chip->present, true);
+		cps8601_start_charge(chip);
+		schedule_work(&chip->attach_work);
+		dev_info(chip->dev, "pen attached (ping width %d)\n", width);
+	}
+	if (chip->present && (active & CPS8601_IRQ_RX_FRAME) &&
+	    !(active & CPS8601_IRQ_RX_DETACH))
+		cps8601_handle_rx_frame(chip);
 }
 
 static irqreturn_t cps8601_irq(int irq, void *data)
@@ -912,23 +1002,8 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 	active = status;
 	cps8601_write16(chip, CPS8601_REG_IRQ_ACK, status);
 
-	if (active & CPS8601_IRQ_RX_ATTACH) {
-		u16 width = 0;
-
-		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
-		cps8601_forget_pen(chip);
-		chip->present = true;
-		schedule_work(&chip->attach_work);
-		dev_info(chip->dev, "pen attached (ping width %d)\n", width);
-	}
-	if (active & CPS8601_IRQ_RX_DETACH) {
-		chip->present = false;
-		cps8601_forget_pen(chip);
-		chip->pen_soc = -1;
-		dev_info(chip->dev, "pen removed\n");
-	}
-	if (active & CPS8601_IRQ_RX_FRAME)
-		cps8601_handle_rx_frame(chip);
+	if (active & (CPS8601_IRQ_RX_ATTACH | CPS8601_IRQ_RX_DETACH | CPS8601_IRQ_RX_FRAME))
+		cps8601_rx_event(chip, active);
 	if (active & CPS8601_IRQ_CHG_STATE) {
 		unsigned int chg = 0;
 
@@ -1011,7 +1086,11 @@ static void cps8601_init_work(struct work_struct *work)
 		goto fail;
 	}
 	chip->irq_armed = true;
-	gpiod_set_value(chip->off_state_gpiod, 0);
+	scoped_guard(mutex, &chip->charge_lock) {
+		/* An early full frame may already have asserted GP_3. */
+		if (chip->charge_state == CPS8601_ALLOWED)
+			gpiod_set_value(chip->off_state_gpiod, 0);
+	}
 	gpiod_set_value(chip->sleep_gpiod, 0);
 	cps8601_hw_reset(chip);
 
@@ -1048,7 +1127,7 @@ static ssize_t present_show(struct device *dev,
 {
 	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
 
-	return sysfs_emit(buf, "%d\n", chip->present);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->present));
 }
 static DEVICE_ATTR_RO(present);
 
@@ -1068,9 +1147,46 @@ static ssize_t pen_soc_show(struct device *dev,
 {
 	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
 
-	return sysfs_emit(buf, "%d\n", chip->pen_soc);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->pen_soc));
 }
 static DEVICE_ATTR_RO(pen_soc);
+
+/*
+ * The coil stops delivering SOC when inhibited. Userspace can report a
+ * fresh Bluetooth battery sample as "<pen_address> <percent>". Check the
+ * verified address under the same lock as detach, never a cached pairing.
+ */
+static ssize_t rx_soc_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct cps8601 *chip = dev_get_drvdata(dev);
+	u64 addr = 0;
+	int i, digit;
+	u8 soc;
+
+	if (count < 14 || count > 17 || buf[12] != ' ' || memchr(buf, '\0', count) ||
+	    kstrtou8(buf + 13, 10, &soc) || soc > 100)
+		return -EINVAL;
+	for (i = 0; i < 12; i++) {
+		digit = hex_to_bin(buf[i]);
+		if (digit < 0)
+			return -EINVAL;
+		addr = (addr << 4) | digit;
+	}
+
+	guard(mutex)(&chip->charge_lock);
+	if (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
+		return -EHOSTDOWN;
+	if (!chip->present || !addr || addr != chip->pen_addr)
+		return -ENODEV;
+
+	if (chip->charge_state == CPS8601_FULL && soc <= CPS8601_RECHARGE_SOC) {
+		WRITE_ONCE(chip->pen_soc, soc);
+		cps8601_start_charge(chip);
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(rx_soc);
 
 static ssize_t fw_version_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
@@ -1193,6 +1309,7 @@ static struct attribute *cps8601_attrs[] = {
 	&dev_attr_present.attr,
 	&dev_attr_pen_address.attr,
 	&dev_attr_pen_soc.attr,
+	&dev_attr_rx_soc.attr,
 	&dev_attr_fw_version.attr,
 	&dev_attr_tx_voltage.attr,
 	&dev_attr_tx_current.attr,
@@ -1232,11 +1349,13 @@ static int cps8601_quiesce(struct cps8601 *chip)
 		chip->irq_armed = false;
 	}
 	cancel_work_sync(&chip->attach_work);
-	cps8601_power_off(chip);
+	scoped_guard(mutex, &chip->charge_lock) {
+		cps8601_detach(chip);
+		cps8601_power_off(chip);
+	}
+	/* Drain the last possible rearm by rx_soc_store() outside its lock. */
+	cancel_delayed_work_sync(&chip->charge_timeout);
 	chip->ready = false;
-	chip->present = false;
-	cps8601_forget_pen(chip);
-	chip->pen_soc = -1;
 	active = chip->hboost_active;
 	ret = cps8601_hboost_req(chip, 0);
 	/* An unavailable optional charger must not prevent system sleep. */
@@ -1296,6 +1415,7 @@ static int cps8601_probe(struct i2c_client *client)
 				     "program regmap init failed\n");
 	mutex_init(&chip->prog_lock);
 	mutex_init(&chip->io_lock);
+	mutex_init(&chip->charge_lock);
 
 	chip->int_gpiod = devm_gpiod_get(dev, "int", GPIOD_IN);
 	chip->sleep_gpiod = devm_gpiod_get(dev, "sleep", GPIOD_OUT_LOW);
@@ -1330,6 +1450,7 @@ static int cps8601_probe(struct i2c_client *client)
 	INIT_WORK(&chip->init_work, cps8601_init_work);
 	INIT_DELAYED_WORK(&chip->retry_work, cps8601_retry_work);
 	INIT_WORK(&chip->attach_work, cps8601_attach_work);
+	INIT_DELAYED_WORK(&chip->charge_timeout, cps8601_charge_timeout);
 	init_completion(&chip->hboost_ack);
 
 	/* Own 0x8011 client so the ADSP both accepts our requests and can
