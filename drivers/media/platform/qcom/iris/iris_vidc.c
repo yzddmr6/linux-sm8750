@@ -190,6 +190,7 @@ int iris_open(struct file *filp)
 
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
+	inst->fence_context = dma_fence_context_alloc(1);
 
 	INIT_LIST_HEAD(&inst->buffers[BUF_BIN].list);
 	INIT_LIST_HEAD(&inst->buffers[BUF_ARP].list);
@@ -673,6 +674,7 @@ static const struct v4l2_file_operations iris_v4l2_file_ops = {
 
 static const struct vb2_ops iris_vb2_ops = {
 	.buf_init                       = iris_vb2_buf_init,
+	.buf_cleanup                    = iris_vb2_buf_cleanup,
 	.queue_setup                    = iris_vb2_queue_setup,
 	.start_streaming                = iris_vb2_start_streaming,
 	.stop_streaming                 = iris_vb2_stop_streaming,

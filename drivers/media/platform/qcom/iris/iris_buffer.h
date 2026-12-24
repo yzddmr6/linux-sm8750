@@ -6,6 +6,7 @@
 #ifndef __IRIS_BUFFER_H__
 #define __IRIS_BUFFER_H__
 
+#include <linux/dma-fence.h>
 #include <media/videobuf2-v4l2.h>
 
 struct iris_inst;
@@ -99,6 +100,7 @@ struct iris_buffer {
 	u32				flags; /* V4L2_BUF_FLAG_* */
 	u64				timestamp;
 	enum iris_buffer_attributes	attr;
+	struct dma_fence		*fence;
 };
 
 struct iris_buffers {
@@ -120,6 +122,9 @@ int iris_alloc_and_queue_input_int_bufs(struct iris_inst *inst);
 int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf);
 int iris_queue_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type buf_type);
 int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf);
+void iris_buffer_attach_fence(struct iris_inst *inst, struct vb2_buffer *vb2,
+			      struct iris_buffer *buf);
+void iris_buffer_signal_fence(struct iris_buffer *buf);
 void iris_vb2_queue_error(struct iris_inst *inst);
 
 #endif

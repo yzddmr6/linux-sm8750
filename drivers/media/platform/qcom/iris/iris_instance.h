@@ -115,6 +115,8 @@ struct iris_inst {
 	u32				enc_scale_height;
 	u32				hfi_layer_type;
 	u32				hfi_layer_count;
+	u64				fence_context;
+	u64				fence_seqno;
 };
 
 #endif

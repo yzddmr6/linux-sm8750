@@ -3,6 +3,10 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#include <linux/moduleparam.h>
+#include <linux/slab.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -872,6 +876,85 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
 	memset(&vbuf->timecode, 0, sizeof(vbuf->timecode));
 }
 
+static bool capture_fence = true;
+module_param(capture_fence, bool, 0444);
+MODULE_PARM_DESC(capture_fence,
+		 "Attach implicit DMA-BUF write fences to decoder DMABUF CAPTURE buffers (default: true)");
+
+struct iris_capture_fence {
+	struct dma_fence base;
+	spinlock_t lock;
+};
+
+static const char *iris_capture_fence_driver_name(struct dma_fence *fence)
+{
+	return "qcom-iris";
+}
+
+static const char *iris_capture_fence_timeline_name(struct dma_fence *fence)
+{
+	return "iris-capture";
+}
+
+static const struct dma_fence_ops iris_capture_fence_ops = {
+	.get_driver_name = iris_capture_fence_driver_name,
+	.get_timeline_name = iris_capture_fence_timeline_name,
+};
+
+void iris_buffer_signal_fence(struct iris_buffer *buf)
+{
+	struct dma_fence *fence;
+
+	if (!buf || !buf->fence)
+		return;
+
+	fence = buf->fence;
+	buf->fence = NULL;
+	dma_fence_signal(fence);
+	dma_fence_put(fence);
+}
+
+void iris_buffer_attach_fence(struct iris_inst *inst, struct vb2_buffer *vb2,
+			      struct iris_buffer *buf)
+{
+	struct iris_capture_fence *cf;
+	struct dma_buf *dbuf;
+	int ret;
+
+	if (!capture_fence || inst->domain != DECODER ||
+	    !V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type) ||
+	    vb2->vb2_queue->memory != VB2_MEMORY_DMABUF)
+		return;
+
+	iris_buffer_signal_fence(buf);
+
+	dbuf = vb2->planes[0].dbuf;
+	if (!dbuf || !dbuf->resv)
+		return;
+
+	cf = kzalloc_obj(*cf);
+	if (!cf)
+		return;
+
+	spin_lock_init(&cf->lock);
+	dma_fence_init(&cf->base, &iris_capture_fence_ops, &cf->lock,
+		       inst->fence_context, ++inst->fence_seqno);
+
+	dma_resv_lock(dbuf->resv, NULL);
+	ret = dma_resv_reserve_fences(dbuf->resv, 1);
+	if (!ret)
+		dma_resv_add_fence(dbuf->resv, &cf->base, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(dbuf->resv);
+
+	if (ret) {
+		dma_fence_signal(&cf->base);
+		dma_fence_put(&cf->base);
+		return;
+	}
+
+	buf->fence = &cf->base;
+}
+
 int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
@@ -917,6 +1000,7 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 		vb2_set_plane_payload(vb2, 0, 0);
 		/* Allow userspace to associate the error with the input frame. */
 		vb2->timestamp = buf->timestamp;
+		iris_buffer_signal_fence(to_iris_buffer(vbuf));
 		v4l2_m2m_buf_done(vbuf, state);
 		return 0;
 	}
@@ -931,6 +1015,7 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 
 	state = VB2_BUF_STATE_DONE;
 	vb2->timestamp = buf->timestamp;
+	iris_buffer_signal_fence(to_iris_buffer(vbuf));
 	v4l2_m2m_buf_done(vbuf, state);
 
 	return 0;

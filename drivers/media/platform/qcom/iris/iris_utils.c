@@ -62,8 +62,10 @@ void iris_helper_buffers_done(struct iris_inst *inst, unsigned int type,
 		while ((buf = v4l2_m2m_src_buf_remove(m2m_ctx)))
 			v4l2_m2m_buf_done(buf, state);
 	} else if (V4L2_TYPE_IS_CAPTURE(type)) {
-		while ((buf = v4l2_m2m_dst_buf_remove(m2m_ctx)))
+		while ((buf = v4l2_m2m_dst_buf_remove(m2m_ctx))) {
+			iris_buffer_signal_fence(to_iris_buffer(buf));
 			v4l2_m2m_buf_done(buf, state);
+		}
 	}
 }
 

@@ -99,6 +99,13 @@ int iris_vb2_buf_init(struct vb2_buffer *vb2)
 	return 0;
 }
 
+void iris_vb2_buf_cleanup(struct vb2_buffer *vb2)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb2);
+
+	iris_buffer_signal_fence(to_iris_buffer(vbuf));
+}
+
 int iris_vb2_queue_setup(struct vb2_queue *q,
 			 unsigned int *num_buffers, unsigned int *num_planes,
 			 unsigned int sizes[], struct device *alloc_devs[])
@@ -333,6 +340,7 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 		}
 	}
 
+	iris_buffer_attach_fence(inst, vb2, to_iris_buffer(vbuf));
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 
 	if (inst->domain == DECODER)
@@ -342,6 +350,7 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 
 exit:
 	if (ret) {
+		iris_buffer_signal_fence(to_iris_buffer(vbuf));
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
