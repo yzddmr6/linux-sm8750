@@ -163,11 +163,14 @@ MODULE_PARM_DESC(fw_project_id,
 
 /* GP_3 gates the transmitter, not the MCU or its detach interrupt. */
 #define CPS8601_RECHARGE_SOC		90
+#define CPS8601_RECHECK_MS		(6 * 60 * 60 * 1000)
+#define CPS8601_PROBE_MS		20000
 #define CPS8601_CHARGE_LIMIT_MS		(120 * 60 * 1000)
 
 enum cps8601_charge_state {
 	CPS8601_ALLOWED,
-	CPS8601_FULL,
+	CPS8601_HOLD,
+	CPS8601_PROBING,
 	CPS8601_TIMED_OUT,
 };
 
@@ -878,15 +881,35 @@ static void cps8601_pen_address(struct cps8601 *chip, const u8 *frame)
 		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
 }
 
-/* Serialized with RX events and rx_soc_store() by charge_lock. */
-static void cps8601_start_charge(struct cps8601 *chip)
+/* One timer covers charging, the hold interval and the short SOC probe.
+ * Arm the deadline before allowing power. All transitions hold charge_lock.
+ */
+static void cps8601_set_charge(struct cps8601 *chip, enum cps8601_charge_state state)
 {
-	unsigned long delay = msecs_to_jiffies(CPS8601_CHARGE_LIMIT_MS);
+	unsigned long delay = 0;
 
-	chip->charge_state = CPS8601_ALLOWED;
-	chip->charge_deadline = jiffies + delay;
-	mod_delayed_work(system_percpu_wq, &chip->charge_timeout, delay);
-	gpiod_set_value(chip->off_state_gpiod, 0);
+	switch (state) {
+	case CPS8601_ALLOWED:
+		delay = msecs_to_jiffies(CPS8601_CHARGE_LIMIT_MS);
+		break;
+	case CPS8601_HOLD:
+		delay = msecs_to_jiffies(CPS8601_RECHECK_MS);
+		break;
+	case CPS8601_PROBING:
+		delay = msecs_to_jiffies(CPS8601_PROBE_MS);
+		break;
+	case CPS8601_TIMED_OUT:
+		/* Latched until detach. No more probes. */
+		break;
+	}
+
+	chip->charge_state = state;
+	if (delay) {
+		chip->charge_deadline = jiffies + delay;
+		mod_delayed_work(system_percpu_wq, &chip->charge_timeout, delay);
+	}
+	gpiod_set_value(chip->off_state_gpiod,
+			state == CPS8601_HOLD || state == CPS8601_TIMED_OUT);
 }
 
 static void cps8601_charge_timeout(struct work_struct *work)
@@ -896,26 +919,51 @@ static void cps8601_charge_timeout(struct work_struct *work)
 
 	guard(mutex)(&chip->charge_lock);
 	/* An old expiry can race a detach and a new charging session. */
-	if (!chip->present || chip->charge_state != CPS8601_ALLOWED ||
-	    time_before(jiffies, chip->charge_deadline) ||
+	if (!chip->present || time_before(jiffies, chip->charge_deadline) ||
 	    READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
 		return;
 
-	chip->charge_state = CPS8601_TIMED_OUT;
-	gpiod_set_value(chip->off_state_gpiod, 1);
-	dev_warn(chip->dev, "pen charge timeout\n");
+	switch (chip->charge_state) {
+	case CPS8601_ALLOWED:
+		cps8601_set_charge(chip, CPS8601_TIMED_OUT);
+		dev_warn(chip->dev, "pen charge timeout\n");
+		break;
+	case CPS8601_HOLD:
+		/* GP_3 blocks coil SOC reports. Some pens never report over BLE. */
+		cps8601_set_charge(chip, CPS8601_PROBING);
+		break;
+	case CPS8601_PROBING:
+		/* No valid frame: inhibit again without guessing a battery level. */
+		cps8601_set_charge(chip, CPS8601_HOLD);
+		break;
+	case CPS8601_TIMED_OUT:
+		break;
+	}
 }
 
 static void cps8601_report_soc(struct cps8601 *chip, u8 soc)
 {
-	if (soc > 100 || chip->pen_soc == soc)
+	if (soc > 100 || chip->charge_state == CPS8601_TIMED_OUT ||
+	    chip->charge_state == CPS8601_HOLD)
 		return;
 
+	/* A repeated 100% is a valid reply, not a duplicate to discard. */
+	if (chip->charge_state == CPS8601_PROBING) {
+		WRITE_ONCE(chip->pen_soc, soc);
+		if (soc <= CPS8601_RECHARGE_SOC &&
+		    time_before(jiffies, chip->charge_deadline))
+			cps8601_set_charge(chip, CPS8601_ALLOWED);
+		else
+			cps8601_set_charge(chip, CPS8601_HOLD);
+		dev_dbg(chip->dev, "pen recheck %u%%\n", soc);
+		return;
+	}
+
+	if (chip->pen_soc == soc)
+		return;
 	WRITE_ONCE(chip->pen_soc, soc);
-	if (soc == 100 && chip->charge_state == CPS8601_ALLOWED) {
-		chip->charge_state = CPS8601_FULL;
-		cancel_delayed_work(&chip->charge_timeout);
-		gpiod_set_value(chip->off_state_gpiod, 1);
+	if (soc == 100) {
+		cps8601_set_charge(chip, CPS8601_HOLD);
 		dev_info(chip->dev, "pen full\n");
 	} else {
 		dev_dbg(chip->dev, "pen soc %u%%\n", soc);
@@ -976,7 +1024,7 @@ static void cps8601_rx_event(struct cps8601 *chip, u16 active)
 		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
 		cps8601_forget_pen(chip);
 		WRITE_ONCE(chip->present, true);
-		cps8601_start_charge(chip);
+		cps8601_set_charge(chip, CPS8601_ALLOWED);
 		schedule_work(&chip->attach_work);
 		dev_info(chip->dev, "pen attached (ping width %d)\n", width);
 	}
@@ -1180,9 +1228,10 @@ static ssize_t rx_soc_store(struct device *dev, struct device_attribute *attr,
 	if (!chip->present || !addr || addr != chip->pen_addr)
 		return -ENODEV;
 
-	if (chip->charge_state == CPS8601_FULL && soc <= CPS8601_RECHARGE_SOC) {
+	if ((chip->charge_state == CPS8601_HOLD || chip->charge_state == CPS8601_PROBING) &&
+	    soc <= CPS8601_RECHARGE_SOC) {
 		WRITE_ONCE(chip->pen_soc, soc);
-		cps8601_start_charge(chip);
+		cps8601_set_charge(chip, CPS8601_ALLOWED);
 	}
 	return count;
 }
