@@ -476,8 +476,11 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	buf->data_size = filled_len;
 
 	if (filled_len) {
-		timestamp_us = timestamp_hi;
-		timestamp_us = (timestamp_us << 32) | timestamp_lo;
+		/* Match venus/vdec.c: dropped frames carry no output timestamp. */
+		if (!(hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)) {
+			timestamp_us = timestamp_hi;
+			timestamp_us = (timestamp_us << 32) | timestamp_lo;
+		}
 	} else {
 		if (inst->domain == DECODER && uncom_pkt->stream_id == 1 &&
 		    !inst->last_buffer_dequeued) {
