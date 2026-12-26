@@ -2,7 +2,10 @@
 // Copyright (c) 2020, Linaro Limited
 
 #include <dt-bindings/soc/qcom,gpr.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/sizes.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -50,6 +53,58 @@ int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
 
 	return audioreach_send_cmd_sync(&gdev->dev, gdev, &apm->result, &apm->lock,
 					NULL, &apm->wait, pkt, rsp_opcode);
+}
+
+static int q6apm_send_oob_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
+				   u32 rsp_opcode, u32 token)
+{
+	gpr_device_t *gdev = apm->gdev;
+	struct gpr_hdr *hdr = &pkt->hdr;
+	int rc;
+
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
+
+	/*
+	 * Hold apm->lock while apm->oob_token is non-zero so no concurrent
+	 * non-OOB q6apm_send_cmd_sync() caller can have its reply filtered.
+	 */
+	mutex_lock(&apm->lock);
+	apm->result.opcode = 0;
+	apm->result.status = 0;
+	WRITE_ONCE(apm->oob_token, token);
+
+	rc = gpr_send_pkt(gdev, pkt);
+	if (rc < 0)
+		goto out;
+
+	/* Pairs with smp_store_release(&apm->result.opcode, ...) in apm_callback(). */
+	if (rsp_opcode)
+		rc = wait_event_timeout(apm->wait, ({
+			u32 op = smp_load_acquire(&apm->result.opcode); /* order status/handle */
+
+			op == hdr->opcode || op == rsp_opcode;
+		}), 5 * HZ);
+	else
+		rc = wait_event_timeout(apm->wait,
+					/* order status/handle reads after opcode */
+					smp_load_acquire(&apm->result.opcode) == hdr->opcode,
+					5 * HZ);
+
+	if (!rc) {
+		dev_err(&gdev->dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
+		rc = -ETIMEDOUT;
+	} else if (READ_ONCE(apm->result.status) > 0) {
+		dev_err(&gdev->dev, "DSP returned error[%x] %x\n", hdr->opcode,
+			READ_ONCE(apm->result.status));
+		rc = -EINVAL;
+	} else {
+		rc = 0;
+	}
+
+out:
+	WRITE_ONCE(apm->oob_token, 0);
+	mutex_unlock(&apm->lock);
+	return rc;
 }
 
 static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
@@ -406,6 +461,239 @@ int q6apm_unmap_pos_buffer(struct device *dev, unsigned int graph_id)
 						 graph_id, true);
 }
 EXPORT_SYMBOL_GPL(q6apm_unmap_pos_buffer);
+
+/*
+ * Matches SID_MASK_DEFAULT in q6apm-dai.c. On SM8750, qcom,q6apm-dais entry 0
+ * binds apps_smmu with stream ID 0x1001 (sid = 1).
+ */
+#define Q6APM_SID_MASK_DEFAULT	0xF
+
+static int q6apm_match_dai_child(struct device *dev, const void *data)
+{
+	return of_device_is_compatible(dev->of_node, "qcom,q6apm-dais");
+}
+
+int q6apm_send_oob_cfg(struct q6apm *apm, uint32_t iid, uint32_t pid,
+		       const void *data, size_t len)
+{
+	struct apm_cmd_shared_mem_unmap_regions *unmap_cmd;
+	struct apm_shared_map_region_payload *mregions;
+	struct apm_cmd_shared_mem_map_regions *map_cmd;
+	struct apm_module_param_data *param_data;
+	struct apm_cmd_header *cmd_header;
+	struct of_phandle_args args;
+	bool retain_dma = false;
+	struct device *dma_dev;
+	size_t payload_sz, buf_sz;
+	u32 handle, seq, token;
+	long long sid = -1;
+	phys_addr_t phys;
+	dma_addr_t paddr;
+	u64 end;
+	void *vaddr;
+	int rc, urc = 0;
+
+	if (!data || !len ||
+	    len > U32_MAX - APM_MODULE_PARAM_DATA_SIZE - (SZ_4K - 1))
+		return -EINVAL;
+
+	if (apm->gdev->domain_id == GPR_DOMAIN_ID_MODEM)
+		return -EOPNOTSUPP;
+
+	/*
+	 * gprsvc:service:2:1 has no IOMMU on SM8750; allocate from the bound
+	 * qcom,q6apm-dais child and encode sid << 32 as q6apm-dai.c does.
+	 * Use device_trylock() (matching q6apm_is_adsp_ready()) to avoid
+	 * AB-BA deadlock with unbind paths while holding the PCM lock.
+	 */
+	dma_dev = device_find_child(apm->dev, NULL, q6apm_match_dai_child);
+	if (!dma_dev) {
+		dev_err(apm->dev, "OOB cfg: q6apm-dais child device not found\n");
+		return -ENODEV;
+	}
+	/* Serialize concurrent OOB callers before checking child bind state. */
+	mutex_lock(&apm->oob_lock);
+	if (!device_trylock(dma_dev)) {
+		rc = -EBUSY;
+		goto err_unlock_oob;
+	}
+	if (!device_is_bound(dma_dev)) {
+		rc = -ENODEV;
+		goto err_unlock_dev;
+	}
+
+	if (of_property_present(dma_dev->of_node, "iommus")) {
+		rc = of_parse_phandle_with_args(dma_dev->of_node, "iommus",
+						"#iommu-cells", 0, &args);
+		if (rc || args.args_count < 1) {
+			if (!rc)
+				of_node_put(args.np);
+			dev_err(apm->dev, "OOB cfg: invalid iommus property on q6apm-dais\n");
+			rc = -EINVAL;
+			goto err_unlock_dev;
+		}
+		sid = args.args[0] & Q6APM_SID_MASK_DEFAULT;
+		of_node_put(args.np);
+	}
+
+	payload_sz = ALIGN(APM_MODULE_PARAM_DATA_SIZE + len, 8);
+	buf_sz = ALIGN(payload_sz, SZ_4K);
+
+	vaddr = dma_alloc_coherent(dma_dev, buf_sz, &paddr, GFP_KERNEL);
+	if (!vaddr) {
+		rc = -ENOMEM;
+		goto err_unlock_dev;
+	}
+
+	end = (u64)paddr + buf_sz - 1;
+	if (sid >= 0 && (!IS_ENABLED(CONFIG_PHYS_ADDR_T_64BIT) ||
+			 end < (u64)paddr || upper_32_bits(end))) {
+		dev_err(apm->dev, "OOB cfg: DMA range %pad+%zu exceeds 32-bit SID encoding\n",
+			&paddr, buf_sz);
+		rc = -EOVERFLOW;
+		goto err_free;
+	}
+
+	phys = (sid < 0) ? (phys_addr_t)paddr : ((phys_addr_t)paddr | ((u64)sid << 32));
+	dev_dbg(apm->dev, "OOB cfg iid=0x%x pid=0x%x len=%zu buf=%zu paddr=%pad phys=%pa sid=%lld\n",
+		iid, pid, len, buf_sz, &paddr, &phys, sid);
+
+	memset(vaddr, 0, buf_sz);
+	param_data = vaddr;
+	param_data->module_instance_id = iid;
+	param_data->param_id = pid;
+	param_data->param_size = len;
+	param_data->error_code = 0;
+	memcpy((u8 *)vaddr + APM_MODULE_PARAM_DATA_SIZE, data, len);
+
+	seq = (apm->oob_seq + 1) & FIELD_MAX(APM_MMAP_TOKEN_OOB_SEQ_MASK);
+	if (!seq)
+		seq = 1;
+	apm->oob_seq = seq;
+	token = APM_MMAP_TOKEN_MAP_TYPE_OOB | FIELD_PREP(APM_MMAP_TOKEN_OOB_SEQ_MASK, seq);
+
+	/* Pre-allocate unmap packet so post-MAP OOM cannot leak a mapped buffer. */
+	{
+		struct gpr_pkt *unmap_pkt =
+			audioreach_alloc_apm_pkt(sizeof(*unmap_cmd),
+						 APM_CMD_SHARED_MEM_UNMAP_REGIONS,
+						 token, apm->gdev->svc.id);
+
+		if (IS_ERR(unmap_pkt)) {
+			rc = PTR_ERR(unmap_pkt);
+			goto err_free;
+		}
+
+		WRITE_ONCE(apm->oob_mem_map_handle, 0);
+
+		/* 1. Map DMA buffer into ADSP APM memory pool (headerless APM packet) */
+		{
+			int map_sz = sizeof(*map_cmd) + sizeof(*mregions);
+			struct gpr_pkt *pkt __free(kfree) =
+				audioreach_alloc_apm_pkt(map_sz, APM_CMD_SHARED_MEM_MAP_REGIONS,
+							 token, apm->gdev->svc.id);
+
+			if (IS_ERR(pkt)) {
+				rc = PTR_ERR(pkt);
+				goto err_free_unmap;
+			}
+			map_cmd = (void *)pkt + GPR_HDR_SIZE;
+			map_cmd->mem_pool_id = APM_MEMORY_MAP_SHMEM8_4K_POOL;
+			map_cmd->num_regions = 1;
+			map_cmd->property_flag = 0;
+			mregions = (void *)map_cmd + sizeof(*map_cmd);
+			mregions->shm_addr_lsw = lower_32_bits(phys);
+			mregions->shm_addr_msw = upper_32_bits(phys);
+			mregions->mem_size_bytes = buf_sz;
+
+			rc = q6apm_send_oob_cmd_sync(apm, pkt, APM_CMD_RSP_SHARED_MEM_MAP_REGIONS,
+						     token);
+			if (rc) {
+				/* A late completion after timeout may still map this buffer. */
+				if (rc == -ETIMEDOUT)
+					retain_dma = true;
+				dev_err(apm->dev, "OOB map failed (%d) for iid=0x%x pid=0x%x%s\n",
+					rc, iid, pid, retain_dma ? ", retaining DMA buffer" : "");
+				goto err_free_unmap;
+			}
+			handle = READ_ONCE(apm->oob_mem_map_handle);
+			if (!handle) {
+				retain_dma = true;
+				dev_err(apm->dev, "OOB map returned no handle, retaining %zu B DMA buffer\n",
+					buf_sz);
+				rc = -EIO;
+				goto err_free_unmap;
+			}
+		}
+
+		/* 2. Send out-of-band APM_CMD_SET_CFG referencing mapped DMA buffer */
+		{
+			struct gpr_pkt *pkt __free(kfree) =
+				audioreach_alloc_cmd_pkt(0, APM_CMD_SET_CFG, token,
+							 apm->gdev->svc.id,
+							 APM_MODULE_INSTANCE_ID);
+
+			if (IS_ERR(pkt)) {
+				rc = PTR_ERR(pkt);
+				goto err_unmap;
+			}
+			cmd_header = (void *)pkt + GPR_HDR_SIZE;
+			cmd_header->payload_address_lsw = lower_32_bits(phys);
+			cmd_header->payload_address_msw = upper_32_bits(phys);
+			cmd_header->mem_map_handle = handle;
+			cmd_header->payload_size = payload_sz;
+
+			rc = q6apm_send_oob_cmd_sync(apm, pkt, 0, token);
+			if (rc) {
+				dev_err(apm->dev, "OOB SET_CFG failed (%d) for iid=0x%x pid=0x%x len=%zu%s\n",
+					rc, iid, pid, len,
+					rc == -ETIMEDOUT ? ", retaining DMA buffer" : "");
+				/* Skip unmap on timeout; ADSP may still read the buffer. */
+				if (rc == -ETIMEDOUT) {
+					retain_dma = true;
+					goto err_free_unmap;
+				}
+			} else {
+				/* Order DSP error_code read after GPR completion */
+				dma_rmb();
+				if (READ_ONCE(param_data->error_code)) {
+					dev_err(apm->dev, "OOB SET_CFG param error 0x%x for iid=0x%x pid=0x%x\n",
+						READ_ONCE(param_data->error_code), iid, pid);
+					rc = -EINVAL;
+				}
+			}
+		}
+
+err_unmap:
+		/* 3. Unmap DMA buffer from ADSP (headerless APM packet) */
+		unmap_cmd = (void *)unmap_pkt + GPR_HDR_SIZE;
+		unmap_cmd->mem_map_handle = handle;
+		urc = q6apm_send_oob_cmd_sync(apm, unmap_pkt, APM_CMD_SHARED_MEM_UNMAP_REGIONS,
+					      token);
+		if (urc) {
+			retain_dma = true;
+			dev_err(apm->dev, "OOB unmap failed (%d), retaining %zu B DMA buffer\n",
+				urc, buf_sz);
+		}
+err_free_unmap:
+		kfree(unmap_pkt);
+	}
+
+	WRITE_ONCE(apm->oob_mem_map_handle, 0);
+	if (!rc && urc)
+		rc = urc;
+	/* Retain DMA buffer whenever mapping state on ADSP is uncertain. */
+	if (retain_dma)
+		goto err_unlock_dev;
+err_free:
+	dma_free_coherent(dma_dev, buf_sz, vaddr, paddr);
+err_unlock_dev:
+	device_unlock(dma_dev);
+err_unlock_oob:
+	mutex_unlock(&apm->oob_lock);
+	put_device(dma_dev);
+	return rc;
+}
 
 int q6apm_free_fragments(struct q6apm_graph *graph, unsigned int dir)
 {
@@ -929,6 +1217,7 @@ static int apm_probe(gpr_device_t *gdev)
 		return -ENOMEM;
 
 	mutex_init(&apm->lock);
+	mutex_init(&apm->oob_lock);
 	apm->dev = dev;
 	apm->gdev = gdev;
 	init_waitqueue_head(&apm->wait);
@@ -938,6 +1227,7 @@ static int apm_probe(gpr_device_t *gdev)
 	idr_init(&apm->graph_info_idr);
 	idr_init(&apm->sub_graphs_idr);
 	idr_init(&apm->containers_idr);
+	idr_init(&apm->control_links_idr);
 
 	idr_init(&apm->modules_idr);
 
@@ -990,10 +1280,14 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	struct gpr_ibasic_rsp_result_t *result;
 	const struct gpr_hdr *hdr = &data->hdr;
 	int graph_id, is_pos_buf;
+	u32 oob_tok;
+	bool is_oob;
 
 	if (!apm)
 		return 0;
 
+	oob_tok = READ_ONCE(apm->oob_token);
+	is_oob = oob_tok || (hdr->token & APM_MMAP_TOKEN_MAP_TYPE_OOB);
 	result = data->payload;
 
 	switch (hdr->opcode) {
@@ -1026,14 +1320,29 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		case APM_CMD_GRAPH_FLUSH:
 		case APM_CMD_GRAPH_STOP:
 		case APM_CMD_SET_CFG:
-			apm->result.opcode = result->opcode;
-			apm->result.status = result->status;
+			if (is_oob && hdr->token != oob_tok)
+				return 0;
+			WRITE_ONCE(apm->result.status, result->status);
+			/* Pairs with smp_load_acquire() in audioreach_send_cmd_sync(). */
+			smp_store_release(&apm->result.opcode, result->opcode);
 			if (result->status)
 				dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
 					result->opcode);
 			wake_up(&apm->wait);
 			break;
 		case APM_CMD_SHARED_MEM_UNMAP_REGIONS:
+			if (is_oob) {
+				if (hdr->token != oob_tok)
+					return 0;
+				if (result->status)
+					dev_err(dev, "Error (%d) Processing 0x%08x cmd\n",
+						result->status, result->opcode);
+				WRITE_ONCE(apm->result.status, result->status);
+				/* Pairs with smp_load_acquire() in audioreach_send_cmd_sync(). */
+				smp_store_release(&apm->result.opcode, result->opcode);
+				wake_up(&apm->wait);
+				break;
+			}
 			apm->result.opcode = result->opcode;
 			apm->result.status = result->status;
 			if (result->status)
@@ -1058,6 +1367,28 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		}
 		break;
 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
+		if (is_oob) {
+			if (hdr->token != oob_tok)
+				return 0;
+			if (data->payload_size < 0 ||
+			    (size_t)data->payload_size < sizeof(*rsp)) {
+				dev_err(dev, "OOB MAP response too short (%d < %zu)\n",
+					data->payload_size, sizeof(*rsp));
+				WRITE_ONCE(apm->oob_mem_map_handle, 0);
+				WRITE_ONCE(apm->result.status, 0);
+				/* Pairs with smp_load_acquire() in audioreach_send_cmd_sync(). */
+				smp_store_release(&apm->result.opcode, hdr->opcode);
+				wake_up(&apm->wait);
+				return -EINVAL;
+			}
+			rsp = data->payload;
+			WRITE_ONCE(apm->oob_mem_map_handle, rsp->mem_map_handle);
+			WRITE_ONCE(apm->result.status, 0);
+			/* Pairs with smp_load_acquire() in audioreach_send_cmd_sync(). */
+			smp_store_release(&apm->result.opcode, hdr->opcode);
+			wake_up(&apm->wait);
+			break;
+		}
 		apm->result.opcode = hdr->opcode;
 		apm->result.status = 0;
 		rsp = data->payload;

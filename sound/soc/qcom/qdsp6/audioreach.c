@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2020, Linaro Limited
 
+#include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
@@ -110,6 +111,26 @@ struct apm_mod_conn_list_params {
 
 #define APM_MOD_CONN_PSIZE(p, n) ALIGN(struct_size(p, conn_obj, n), 8)
 
+/* Control Links */
+struct apm_control_link_obj {
+	u32 peer1_mod_inst_id;
+	u32 peer1_mod_port_id;
+	u32 peer2_mod_inst_id;
+	u32 peer2_mod_port_id;
+	u32 num_props;
+	struct apm_prop_data intent_data;
+	u32 num_intents;
+	u32 intent_id_list[MAX_INTENTS];
+} __packed;
+
+struct apm_mod_control_links_params {
+	struct apm_module_param_data param_data;
+	u32 num_ctrl_link_cfg;
+	struct apm_control_link_obj link_obj[];
+} __packed;
+
+#define APM_MOD_CTRL_LINK_PSIZE(p, n) ALIGN(struct_size(p, link_obj, n), 8)
+
 struct apm_graph_open_params {
 	struct apm_cmd_header *cmd_header;
 	struct apm_sub_graph_params *sg_data;
@@ -117,6 +138,7 @@ struct apm_graph_open_params {
 	struct apm_module_list_params *mod_list_data;
 	struct apm_prop_list_params *mod_prop_data;
 	struct apm_mod_conn_list_params *mod_conn_list_data;
+	struct apm_mod_control_links_params *mod_control_links_data;
 } __packed;
 
 struct apm_pcm_module_media_fmt_cmd {
@@ -428,23 +450,25 @@ static void audioreach_populate_graph(struct q6apm *apm,
 				      const struct list_head *sg_list,
 				      int num_sub_graphs)
 {
+	struct apm_mod_control_links_params *cl_data = open->mod_control_links_data;
 	struct apm_mod_conn_list_params *mc_data = open->mod_conn_list_data;
 	struct apm_module_list_params *ml_data = open->mod_list_data;
 	struct apm_prop_list_params *mp_data = open->mod_prop_data;
 	struct apm_container_params *c_data = open->cont_data;
 	struct apm_sub_graph_params *sg_data = open->sg_data;
-	int ncontainer = 0, nmodule = 0, nconn = 0;
+	int ncontainer = 0, nmodule = 0, nconn = 0, nlink = 0;
 	struct apm_mod_prop_obj *module_prop_obj;
 	struct audioreach_container *container;
+	struct audioreach_control_link *clink;
+	struct apm_control_link_obj *clink_obj;
 	struct apm_module_conn_obj *conn_obj;
 	struct audioreach_module *module;
 	struct audioreach_sub_graph *sg;
 	struct apm_container_obj *cobj;
 	struct apm_mod_list_obj *mlobj;
-	int i = 0;
+	int i = 0, j;
 
 	mlobj = &ml_data->mod_list_obj[0];
-
 
 	if (info->dst_mod_inst_id && info->src_mod_inst_id) {
 		conn_obj = &mc_data->conn_obj[nconn];
@@ -459,6 +483,60 @@ static void audioreach_populate_graph(struct q6apm *apm,
 		struct apm_sub_graph_data *sg_cfg = &sg_data->sg_cfg[i++];
 
 		apm_populate_sub_graph_config(sg_cfg, sg);
+
+		if (cl_data) {
+			list_for_each_entry(clink, &sg->control_link_list, node) {
+				bool dup = false;
+				int k;
+
+				/* Both subgraphs usually declare the link, send it once */
+				for (k = 0; k < nlink; k++) {
+					struct apm_control_link_obj *o = &cl_data->link_obj[k];
+
+					if ((o->peer1_mod_inst_id == clink->peer1_mod_inst_id &&
+					     o->peer1_mod_port_id == clink->peer1_mod_port_id &&
+					     o->peer2_mod_inst_id == clink->peer2_mod_inst_id &&
+					     o->peer2_mod_port_id == clink->peer2_mod_port_id) ||
+					    (o->peer1_mod_inst_id == clink->peer2_mod_inst_id &&
+					     o->peer1_mod_port_id == clink->peer2_mod_port_id &&
+					     o->peer2_mod_inst_id == clink->peer1_mod_inst_id &&
+					     o->peer2_mod_port_id == clink->peer1_mod_port_id)) {
+						dup = true;
+						break;
+					}
+				}
+				if (dup)
+					continue;
+
+				clink_obj = &cl_data->link_obj[nlink++];
+				clink_obj->peer1_mod_inst_id = clink->peer1_mod_inst_id;
+				clink_obj->peer1_mod_port_id = clink->peer1_mod_port_id;
+				clink_obj->peer2_mod_inst_id = clink->peer2_mod_inst_id;
+				clink_obj->peer2_mod_port_id = clink->peer2_mod_port_id;
+				clink_obj->intent_data.prop_id =
+					APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST;
+				clink_obj->num_props = 1;
+				clink_obj->num_intents = 0;
+
+				/* Pack the intents that are set into a dense list */
+				for (j = 0; j < MAX_INTENTS; j++) {
+					if (clink->intent[j]) {
+						u32 idx = clink_obj->num_intents++;
+
+						clink_obj->intent_id_list[idx] = clink->intent[j];
+					}
+				}
+
+				/*
+				 * link_obj[] has a fixed stride (MAX_INTENTS slots
+				 * reserved per object), so report the full payload so
+				 * the DSP walks on to the correct next object.
+				 */
+				clink_obj->intent_data.prop_size =
+					sizeof(clink_obj->num_intents) +
+					sizeof(clink_obj->intent_id_list);
+			}
+		}
 
 		list_for_each_entry(container, &sg->container_list, node) {
 			cobj = &c_data->cont_obj[ncontainer];
@@ -495,23 +573,29 @@ static void audioreach_populate_graph(struct q6apm *apm,
 			ncontainer++;
 		}
 	}
+
+	/* The dedupe above may have packed fewer links */
+	if (cl_data)
+		cl_data->num_ctrl_link_cfg = nlink;
 }
 
 void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 				 const struct audioreach_graph_info *info)
 {
-	int payload_size, sg_sz, cont_sz, ml_sz, mp_sz, mc_sz;
+	int payload_size, sg_sz, cl_sz = 0, cont_sz, ml_sz, mp_sz, mc_sz;
+	struct apm_mod_control_links_params *clink_params;
 	struct apm_module_param_data  *param_data;
 	struct apm_container_params *cont_params;
 	struct audioreach_container *container;
 	struct apm_sub_graph_params *sg_params;
 	struct apm_mod_conn_list_params *mcon;
-	struct apm_graph_open_params params;
+	struct apm_graph_open_params params = {};
 	struct apm_prop_list_params *mprop;
 	struct audioreach_module *module;
 	struct audioreach_sub_graph *sgs;
 	struct apm_mod_list_obj *mlobj;
 	const struct list_head *sg_list;
+	int num_control_links = 0;
 	int num_connections = 0;
 	int num_containers = 0;
 	int num_sub_graphs = 0;
@@ -529,6 +613,7 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 
 	list_for_each_entry(sgs, sg_list, node) {
 		num_sub_graphs++;
+		num_control_links += sgs->num_control_links;
 		list_for_each_entry(container, &sgs->container_list, node) {
 			num_containers++;
 			num_modules += container->num_modules;
@@ -544,13 +629,15 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	num_modules_list = num_containers;
 	sg_sz = APM_SUB_GRAPH_PSIZE(sg_params, num_sub_graphs);
 	cont_sz = APM_CONTAINER_PSIZE(cont_params, num_containers);
+	if (num_control_links)
+		cl_sz = APM_MOD_CTRL_LINK_PSIZE(clink_params, num_control_links);
 
 	ml_sz = ALIGN(ml_sz, 8);
 
 	mp_sz = APM_MOD_PROP_PSIZE(mprop, num_modules);
 	mc_sz =	APM_MOD_CONN_PSIZE(mcon, num_connections);
 
-	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz;
+	payload_size = sg_sz + cl_sz + cont_sz + ml_sz + mp_sz + mc_sz;
 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_GRAPH_OPEN, 0);
 	if (IS_ERR(pkt))
 		return pkt;
@@ -602,6 +689,17 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	params.mod_conn_list_data->num_connections = num_connections;
 	p += mc_sz;
 
+	/* Omit empty control-link TLV to preserve GRAPH_OPEN for existing topologies */
+	if (num_control_links) {
+		params.mod_control_links_data = p;
+		param_data = &params.mod_control_links_data->param_data;
+		param_data->module_instance_id = APM_MODULE_INSTANCE_ID;
+		param_data->param_id = APM_PARAM_ID_MODULE_CTRL_LINK_CFG;
+		param_data->param_size = cl_sz - APM_MODULE_PARAM_DATA_SIZE;
+		params.mod_control_links_data->num_ctrl_link_cfg = num_control_links;
+		p += cl_sz;
+	}
+
 	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs);
 
 	return pkt;
@@ -631,17 +729,25 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 	if (rc < 0)
 		goto err;
 
+	/* Pairs with smp_store_release(&apm->result.opcode, ...) in apm_callback(). */
 	if (rsp_opcode)
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode) ||
-					(result->opcode == rsp_opcode),	5 * HZ);
+		rc = wait_event_timeout(*cmd_wait, ({
+			u32 op = smp_load_acquire(&result->opcode); /* order status/handle reads */
+
+			op == hdr->opcode || op == rsp_opcode;
+		}), 5 * HZ);
 	else
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode), 5 * HZ);
+		rc = wait_event_timeout(*cmd_wait,
+					/* order status/handle reads after opcode */
+					smp_load_acquire(&result->opcode) == hdr->opcode,
+					5 * HZ);
 
 	if (!rc) {
 		dev_err(dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
 		rc = -ETIMEDOUT;
-	} else if (result->status > 0) {
-		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode, result->status);
+	} else if (READ_ONCE(result->status) > 0) {
+		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode,
+			READ_ONCE(result->status));
 		rc = -EINVAL;
 	} else {
 		/* DSP successfully finished the command */
@@ -1577,6 +1683,66 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 	return rc;
 }
 
+static int audioreach_sktune_load_oob(struct q6apm_graph *graph,
+				      const struct audioreach_module *module,
+				      u32 param_id, const char *fw_name)
+{
+	const struct firmware *fw;
+	int rc;
+
+	rc = request_firmware(&fw, fw_name, graph->dev);
+	if (rc) {
+		dev_err(graph->dev, "SKTune (0x%x): failed to load %s (%d)\n",
+			module->instance_id, fw_name, rc);
+		return rc;
+	}
+
+	rc = q6apm_send_oob_cfg(graph->apm, module->instance_id,
+				param_id, fw->data, fw->size);
+	if (rc)
+		dev_err(graph->dev, "SKTune (0x%x): OOB cfg %s (%zu B) failed (%d)\n",
+			module->instance_id, fw_name, fw->size, rc);
+	else
+		dev_dbg(graph->dev, "SKTune (0x%x): loaded %s (%zu B)\n",
+			module->instance_id, fw_name, fw->size);
+	release_firmware(fw);
+	return rc;
+}
+
+static int audioreach_sktune_pre_set_cfg(struct q6apm_graph *graph,
+					 const struct audioreach_module *module)
+{
+	int rc;
+
+	rc = audioreach_sktune_load_oob(graph, module, PARAM_ID_SKTUNE_PRE_CFG,
+					"qcom/sm8750/erhai/sktune_pre.bin");
+	if (rc)
+		return rc;
+
+	return audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_PRE_ENABLE, 1);
+}
+
+static int audioreach_sktune_rx_set_cfg(struct q6apm_graph *graph,
+					const struct audioreach_module *module,
+					const struct audioreach_module_config *cfg)
+{
+	int rc;
+
+	rc = audioreach_sktune_load_oob(graph, module, PARAM_ID_SKTUNE_RX_CFG,
+					"qcom/sm8750/erhai/sktune_rx.bin");
+	if (rc)
+		return rc;
+
+	/* Apply board-specific SKTune RX metadata from topology (e.g. PID 0x10013d30/48). */
+	if (module->data) {
+		rc = audioreach_set_module_config(graph, module, cfg);
+		if (rc)
+			return rc;
+	}
+
+	return audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_RX_ENABLE, 1);
+}
+
 int audioreach_set_media_format(struct q6apm_graph *graph,
 				const struct audioreach_module *module,
 				const struct audioreach_module_config *cfg)
@@ -1643,11 +1809,24 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		if (!rc)
 			rc = audioreach_module_enable(graph, module, true);
 		break;
+	case MODULE_ID_AWINIC_SKTUNE_PRE:
+		rc = audioreach_sktune_pre_set_cfg(graph, module);
+		break;
+	case MODULE_ID_AWINIC_SKTUNE_RX:
+		rc = audioreach_sktune_rx_set_cfg(graph, module, cfg);
+		break;
+	case MODULE_ID_AWINIC_SKTUNE_VI:
+		rc = audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_VI_ENABLE, 1);
+		break;
 	case MODULE_ID_AUDIO_IF_SOURCE:
 	case MODULE_ID_AUDIO_IF_SINK:
 		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
 		break;
 	case MODULE_ID_TDM_SOURCE:
+		rc = audioreach_tdm_set_media_format(graph, module, cfg);
+		if (!rc && module->data)
+			rc = audioreach_set_module_config(graph, module, cfg);
+		break;
 	case MODULE_ID_TDM_SINK:
 		rc = audioreach_tdm_set_media_format(graph, module, cfg);
 		break;
