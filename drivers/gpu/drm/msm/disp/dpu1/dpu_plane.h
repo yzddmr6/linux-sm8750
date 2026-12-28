@@ -24,8 +24,6 @@
  * @multirect_index: index of the rectangle of SSPP
  * @multirect_mode: parallel or time multiplex multirect mode
  * @pending:	whether the current update is still pending
- * @plane_fetch_bw: calculated BW per plane
- * @plane_clk: calculated clk per plane
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @layout:     framebuffer memory layout
  */
@@ -36,9 +34,6 @@ struct dpu_plane_state {
 	enum dpu_stage stage;
 	bool needs_qos_remap;
 	bool pending;
-
-	u64 plane_fetch_bw;
-	u64 plane_clk;
 
 	bool needs_dirtyfb;
 
@@ -62,6 +57,12 @@ struct drm_plane *dpu_plane_init_virtual(struct drm_device *dev,
 
 int dpu_plane_color_fill(struct drm_plane *plane,
 		uint32_t color, uint32_t alpha);
+
+u64 dpu_plane_calc_bw(const struct drm_plane_state *plane_state,
+		      const struct drm_display_mode *mode);
+
+u64 dpu_plane_calc_clk(const struct drm_plane_state *plane_state,
+		       const struct drm_display_mode *mode);
 
 #ifdef CONFIG_DEBUG_FS
 void dpu_plane_danger_signal_ctrl(struct drm_plane *plane, bool enable);

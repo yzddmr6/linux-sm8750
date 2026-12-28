@@ -15,6 +15,7 @@
 #include "dpu_kms.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
+#include "dpu_plane.h"
 #include "dpu_core_perf.h"
 
 /**
@@ -62,11 +63,12 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
 {
 	struct drm_plane *plane;
 	const struct drm_plane_state *plane_state;
+	const struct drm_display_mode *mode = &state->adjusted_mode;
 	u64 crtc_plane_bw = 0;
 	u32 bw_factor;
 
 	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
-		crtc_plane_bw += to_dpu_plane_state(plane_state)->plane_fetch_bw;
+		crtc_plane_bw += dpu_plane_calc_bw(plane_state, mode);
 
 	bw_factor = perf_cfg->bw_inefficiency_factor;
 	if (bw_factor) {
@@ -80,29 +82,21 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
 /**
  * _dpu_core_perf_calc_clk() - to calculate clock per crtc
  * @perf_cfg: performance configuration
- * @crtc: pointer to a crtc
  * @state: pointer to a crtc state
  * Return: returns max clk for all planes in crtc.
  */
 static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
-		struct drm_crtc *crtc, struct drm_crtc_state *state)
+		struct drm_crtc_state *state)
 {
 	struct drm_plane *plane;
-	struct dpu_plane_state *pstate;
-	struct drm_display_mode *mode;
+	const struct drm_plane_state *plane_state;
+	const struct drm_display_mode *mode = &state->adjusted_mode;
 	u64 mode_clk;
-
-	mode = &state->adjusted_mode;
 
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
 
-	drm_atomic_crtc_for_each_plane(plane, crtc) {
-		pstate = to_dpu_plane_state(plane->state);
-		if (!pstate)
-			continue;
-
-		mode_clk = max(pstate->plane_clk, mode_clk);
-	}
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
+		mode_clk = max(dpu_plane_calc_clk(plane_state, mode), mode_clk);
 
 	return dpu_core_perf_adjusted_mode_clk(mode_clk, perf_cfg);
 }
@@ -128,7 +122,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 
 	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
-	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
+	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, state);
 	DRM_DEBUG_ATOMIC(
 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",
 			crtc->base.id, perf->core_clk_rate,
