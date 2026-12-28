@@ -104,19 +104,40 @@ static struct dpu_kms *_dpu_plane_get_kms(struct drm_plane *plane)
 }
 
 /**
- * _dpu_plane_calc_bw - calculate bandwidth required for a plane
+ * _dpu_plane_calc_bw - calculate frame-average bandwidth required for a pipe
+ * @fmt: Pointer to source buffer format
+ * @mode: Pointer to drm display mode
+ * @pipe_cfg: Pointer to pipe configuration
+ * Return: Frame-average arbitrated bandwidth (AB) in bytes per second.
+ * BW Equation: src_w * src_h * bpp * fps
+ */
+static u64 _dpu_plane_calc_bw(const struct msm_format *fmt,
+			      const struct drm_display_mode *mode,
+			      const struct dpu_sw_pipe_cfg *pipe_cfg)
+{
+	int src_width, src_height, fps;
+
+	src_width = drm_rect_width(&pipe_cfg->src_rect);
+	src_height = drm_rect_height(&pipe_cfg->src_rect);
+	fps = drm_mode_vrefresh(mode);
+
+	return (u64)src_width * src_height * fmt->bpp * fps;
+}
+
+/**
+ * _dpu_plane_calc_ib - calculate instantaneous bandwidth required for a pipe
  * @catalog: Points to dpu catalog structure
  * @fmt: Pointer to source buffer format
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated bandwidth in the plane state.
- * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
- * Prefill BW Equation: line src bytes * line_time
+ * Return: Instantaneous bandwidth (IB) in bytes per second.
+ * IB Equation: src_w * v_total * fps * bpp * (src_h / dst_h)
+ * Prefill IB Equation: plane_bw * hw_latency_lines / prefill_lines
  */
-static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
-	const struct msm_format *fmt,
-	const struct drm_display_mode *mode,
-	struct dpu_sw_pipe_cfg *pipe_cfg)
+static u64 _dpu_plane_calc_ib(const struct dpu_mdss_cfg *catalog,
+			      const struct msm_format *fmt,
+			      const struct drm_display_mode *mode,
+			      const struct dpu_sw_pipe_cfg *pipe_cfg)
 {
 	int src_width, src_height, dst_height, fps;
 	u64 plane_pixel_rate, plane_bit_rate;
@@ -137,7 +158,7 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	scale_factor = src_height > dst_height ?
 		mult_frac(src_height, 1, dst_height) : 1;
 
-	plane_pixel_rate = src_width * mode->vtotal * fps;
+	plane_pixel_rate = (u64)src_width * mode->vtotal * fps;
 	plane_bit_rate = plane_pixel_rate * fmt->bpp;
 
 	plane_bw = plane_bit_rate * scale_factor;
@@ -159,11 +180,11 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
  * _dpu_plane_calc_clk - calculate clock required for a plane
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated clock in the plane state.
+ * Return: calculated clock for the pipe
  * Clock equation: dst_w * v_total * fps * (src_h / dst_h)
  */
 static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
-		struct dpu_sw_pipe_cfg *pipe_cfg)
+		const struct dpu_sw_pipe_cfg *pipe_cfg)
 {
 	int dst_width, src_height, dst_height, fps;
 	u64 plane_clk;
@@ -173,8 +194,7 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
 	fps = drm_mode_vrefresh(mode);
 
-	plane_clk =
-		dst_width * mode->vtotal * fps;
+	plane_clk = (u64)dst_width * mode->vtotal * fps;
 
 	if (src_height > dst_height) {
 		plane_clk *= src_height;
@@ -182,6 +202,71 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	}
 
 	return plane_clk;
+}
+
+u64 dpu_plane_calc_bw(const struct drm_plane_state *plane_state,
+		      const struct drm_display_mode *mode)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+	const struct msm_format *fmt;
+	u64 bw = 0;
+	int i;
+
+	if (!plane_state->visible)
+		return 0;
+
+	fmt = msm_framebuffer_format(plane_state->fb);
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+		bw += _dpu_plane_calc_bw(fmt, mode, &pstate->pipe_cfg[i]);
+	}
+
+	return bw;
+}
+
+u64 dpu_plane_calc_ib(const struct drm_plane_state *plane_state,
+		      const struct drm_display_mode *mode)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+	const struct dpu_plane *pdpu = to_dpu_plane(plane_state->plane);
+	const struct msm_format *fmt;
+	u64 ib = 0;
+	int i;
+
+	if (!plane_state->visible)
+		return 0;
+
+	fmt = msm_framebuffer_format(plane_state->fb);
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+		ib = max(ib, _dpu_plane_calc_ib(pdpu->catalog, fmt, mode,
+						&pstate->pipe_cfg[i]));
+	}
+
+	return ib;
+}
+
+u64 dpu_plane_calc_clk(const struct drm_plane_state *plane_state,
+		       const struct drm_display_mode *mode)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+	u64 clk = 0;
+	int i;
+
+	if (!plane_state->visible)
+		return 0;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+		clk = max(clk, _dpu_plane_calc_clk(mode, &pstate->pipe_cfg[i]));
+	}
+
+	return clk;
 }
 
 /**
@@ -1570,19 +1655,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 
 	if (pstate->needs_qos_remap)
 		pstate->needs_qos_remap = false;
-
-	pstate->plane_fetch_bw = 0;
-	pstate->plane_clk = 0;
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
-			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
-							     &crtc->mode, &pstate->pipe_cfg[i]);
-
-		pstate->plane_clk = max(pstate->plane_clk,
-					_dpu_plane_calc_clk(&crtc->mode,
-							    &pstate->pipe_cfg[i]));
-	}
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)
