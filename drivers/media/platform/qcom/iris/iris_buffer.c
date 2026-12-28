@@ -897,6 +897,7 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 	vb2 = &vbuf->vb2_buf;
 
 	vbuf->flags |= buf->flags;
+	vb2->timestamp = buf->timestamp;
 
 	/* LAST completes the drain even if the final frame has no valid payload.
 	 * Record it before returning an error buffer, otherwise the next capture
@@ -912,24 +913,22 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 		inst->last_buffer_dequeued = true;
 	}
 
-	if (buf->flags & V4L2_BUF_FLAG_ERROR) {
-		state = VB2_BUF_STATE_ERROR;
-		vb2_set_plane_payload(vb2, 0, 0);
-		vb2->timestamp = 0;
-		v4l2_m2m_buf_done(vbuf, state);
-		return 0;
-	}
-
 	if (V4L2_TYPE_IS_CAPTURE(type)) {
-		vb2_set_plane_payload(vb2, 0, buf->data_size);
 		vbuf->sequence = inst->sequence_cap++;
 		iris_get_ts_metadata(inst, buf->timestamp, vbuf);
 	} else {
 		vbuf->sequence = inst->sequence_out++;
 	}
 
-	state = VB2_BUF_STATE_DONE;
-	vb2->timestamp = buf->timestamp;
+	if (buf->flags & V4L2_BUF_FLAG_ERROR) {
+		state = VB2_BUF_STATE_ERROR;
+		vb2_set_plane_payload(vb2, 0, 0);
+	} else {
+		if (V4L2_TYPE_IS_CAPTURE(type))
+			vb2_set_plane_payload(vb2, 0, buf->data_size);
+		state = VB2_BUF_STATE_DONE;
+	}
+
 	v4l2_m2m_buf_done(vbuf, state);
 
 	return 0;
