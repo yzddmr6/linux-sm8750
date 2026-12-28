@@ -754,6 +754,22 @@
 			thermal-sensors = <&pmk8550_vadc 0x144>;
 		};
 
+		wlan-thermal {
+			thermal-sensors = <&pmk8550_vadc 0x146>;
+		};
+
+		pa1-thermal {
+			thermal-sensors = <&pmk8550_vadc 0x147>;
+		};
+
+		rear-tof-thermal {
+			thermal-sensors = <&pmk8550_vadc 0x148>;
+		};
+
+		svooc-mos-thermal {
+			thermal-sensors = <&pmk8550_vadc 0x74b>;
+		};
+
 		/*
 		 * Trips and actions follow the stock sys-therm-0 zone on the
 		 * same thermistor (C.34 dtbo, qcom/sun-pmic-overlay.dtsi and
@@ -1957,6 +1973,33 @@
 		qcom,adc-tm;
 	};
 
+	channel@146 {
+		reg = <0x146>;
+		label = "wlan-therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
+	};
+
+	channel@147 {
+		reg = <0x147>;
+		label = "pa1-therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
+	};
+
+	channel@148 {
+		reg = <0x148>;
+		label = "rear-tof-therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
+	};
+
 	channel@149 {
 		reg = <0x149>;
 		label = "gpio2-therm";
@@ -1974,6 +2017,16 @@
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@74b {
+		reg = <0x74b>;
+		label = "svooc_mos_btb_therm";
+		qcom,adc5-gen4;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
 	};
 
 	channel@74c {
