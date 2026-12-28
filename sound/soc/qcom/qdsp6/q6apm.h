@@ -67,7 +67,13 @@ struct q6apm {
 	struct idr graph_info_idr;
 	struct idr sub_graphs_idr;
 	struct idr containers_idr;
+	struct idr control_links_idr;
 	struct idr modules_idr;
+	/* Serializes out-of-band map/SET_CFG/unmap transactions */
+	struct mutex oob_lock;
+	u32 oob_seq;
+	u32 oob_token;
+	u32 oob_mem_map_handle;
 };
 
 struct audio_buffer {
@@ -166,4 +172,6 @@ int q6apm_push_pull_config(struct q6apm_graph *graph, phys_addr_t bphys,
 			   phys_addr_t pphys, uint32_t size);
 
 int q6apm_register_watermark_event(struct q6apm_graph *graph, int watermark_bytes, int num_levels);
+int q6apm_send_oob_cfg(struct q6apm *apm, uint32_t iid, uint32_t pid,
+		       const void *data, size_t len);
 #endif /* __APM_GRAPH_ */

@@ -71,6 +71,8 @@ struct q6apm_graph;
 #define APM_CMD_RSP_SHARED_MEM_MAP_REGIONS	0x02001001
 #define APM_MMAP_TOKEN_GID_MASK			GENMASK(15, 0)
 #define APM_MMAP_TOKEN_MAP_TYPE_POS_BUF		BIT(16)
+#define APM_MMAP_TOKEN_MAP_TYPE_OOB		BIT(17)
+#define APM_MMAP_TOKEN_OOB_SEQ_MASK		GENMASK(31, 18)
 #define APM_MMAP_TOKEN_MAP_TYPE_SHIFT		16
 #define APM_CMD_RSP_GET_CFG			0x02001000
 #define APM_CMD_CLOSE_ALL			0x01001013
@@ -172,6 +174,20 @@ struct apm_module_conn_obj {
 	uint32_t dst_mod_inst_id;
 	uint32_t dst_mod_ip_port_id;
 } __packed;
+
+#define APM_PARAM_ID_MODULE_CTRL_LINK_CFG		0x08001061
+#define APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST	0x08001062
+
+/* AWINIC SKTune static ADSP modules (stock erhai ColorOS adsp.mbn / ACDB) */
+#define MODULE_ID_AWINIC_SKTUNE_VI			0x10013d00
+#define MODULE_ID_AWINIC_SKTUNE_RX			0x10013d01
+#define MODULE_ID_AWINIC_SKTUNE_PRE			0x10013d02
+
+#define PARAM_ID_SKTUNE_RX_ENABLE			0x10013d11
+#define PARAM_ID_SKTUNE_RX_CFG				0x10013d12
+#define PARAM_ID_SKTUNE_VI_ENABLE			0x10013d13
+#define PARAM_ID_SKTUNE_PRE_ENABLE			0x10013d14
+#define PARAM_ID_SKTUNE_PRE_CFG				0x10013d26
 
 #define APM_PARAM_ID_GAIN			0x08001006
 
@@ -942,6 +958,19 @@ struct audioreach_graph_info {
 	uint32_t dst_mod_ip_port_id;
 };
 
+#define MAX_INTENTS 4
+
+struct audioreach_control_link {
+	uint32_t id;
+	uint32_t peer1_mod_inst_id;
+	uint32_t peer1_mod_port_id;
+	uint32_t peer2_mod_inst_id;
+	uint32_t peer2_mod_port_id;
+	uint32_t intent[MAX_INTENTS];
+	struct list_head node;
+	struct audioreach_sub_graph *sub_graph;
+};
+
 struct audioreach_sub_graph {
 	uint32_t sub_graph_id;
 	uint32_t perf_mode;
@@ -952,6 +981,8 @@ struct audioreach_sub_graph {
 	struct audioreach_graph_info *info;
 	uint32_t num_containers;
 	struct list_head container_list;
+	uint32_t num_control_links;
+	struct list_head control_link_list;
 };
 
 struct audioreach_container {
