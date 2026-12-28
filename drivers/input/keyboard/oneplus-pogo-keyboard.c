@@ -467,7 +467,7 @@ static void pogo_kb_release_touches(struct pogo_kb *kb)
 	struct input_dev *input = kb->tp;
 	unsigned int i;
 
-	if (!input || !kb->touching)
+	if (!input)
 		return;
 
 	for (i = 0; i < POGO_KB_TP_SLOTS; i++) {
