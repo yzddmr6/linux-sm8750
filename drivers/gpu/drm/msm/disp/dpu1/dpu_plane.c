@@ -54,6 +54,13 @@
 #define DPU_QSEED3_DEFAULT_PRELOAD_V 0x3
 #define DPU_QSEED4_DEFAULT_PRELOAD_V 0x2
 #define DPU_QSEED4_DEFAULT_PRELOAD_H 0x4
+/*
+ * QSEED4 v3.4 (SSPP_SCALER_VER(3, 4), e.g. SM8750) reset QSEED3_PRELOAD is
+ * 0x03070307, corresponding to neutral preload (halfSupport + 2) of H=7 and V=3.
+ */
+#define DPU_QSEED4_3_4_PRELOAD_H 0x7
+#define DPU_QSEED4_3_4_PRELOAD_V 0x3
+#define DPU_QSEED4_PHASE_ROUNDING 0x4000
 
 #define DEFAULT_REFRESH_RATE	60
 
@@ -525,9 +532,143 @@ static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
 	return csc_ptr;
 }
 
+static s64 _dpu_plane_floor_shift(s64 val, unsigned int shift)
+{
+	s32 rem;
+	s64 q = div_s64_rem(val, 1 << shift, &rem);
+
+	return rem < 0 ? q - 1 : q;
+}
+
+static void _dpu_plane_qseed4_calc_axis(u32 step, u32 neutral_preload,
+					s64 dst_off, s64 pipe_dst_len,
+					s64 src_off, u32 roi_len,
+					u32 total_src_len,
+					u32 *preload_out, u32 *init_phase_out,
+					int *start_ftch_out, int *end_ftch_out,
+					u32 *req_out)
+{
+	s64 base_init, raw_ip, ip_int, last_raw, last_int, last_frac;
+	s64 rightmost_tap, need_start, need_end, preload;
+	s64 avail_start = max_t(s64, src_off, 0);
+	s64 avail_end = max_t(s64, (s64)total_src_len - (src_off + roi_len), 0);
+	int start_ftch, end_ftch;
+
+	/*
+	 * Align output pixel centers with source pixel centers:
+	 * sample(n) = (n + 0.5) * step - 0.5, with 0x4000 (half of a 6-bit
+	 * phase bin in Q21) for nearest-bin rounding.
+	 */
+	base_init = _dpu_plane_floor_shift((s64)step - PHASE_STEP_UNIT_SCALE, 1) +
+		    DPU_QSEED4_PHASE_ROUNDING;
+
+	raw_ip = base_init + dst_off * step - (src_off << PHASE_STEP_SHIFT);
+	ip_int = _dpu_plane_floor_shift(raw_ip, PHASE_STEP_SHIFT);
+
+	/* SSPP_SW_PIX_EXT_* fetch fields are 8-bit (bytemask 0xff in dpu_hw_sspp.c) */
+	need_start = ip_int < 0 ? -ip_int : 0;
+	start_ftch = min_t(s64, need_start, min_t(s64, avail_start, 0xff));
+
+	last_raw = raw_ip + (pipe_dst_len - 1) * step;
+	last_int = _dpu_plane_floor_shift(last_raw, PHASE_STEP_SHIFT);
+	last_frac = last_raw - (last_int << PHASE_STEP_SHIFT);
+	rightmost_tap = last_int + (last_frac > 0 ? 1 : 0);
+	need_end = max_t(s64, rightmost_tap - ((s64)roi_len - 1), 0);
+	end_ftch = min_t(s64, need_end, min_t(s64, avail_end, 0xff));
+
+	/* QSEED3_PRELOAD fields are 7-bit (0x7f mask in dpu_hw_util.c) */
+	preload = (s64)neutral_preload + ip_int + start_ftch;
+	*preload_out = clamp_t(s64, preload, 0, 0x7f);
+	*init_phase_out = (u32)(raw_ip - (ip_int << PHASE_STEP_SHIFT));
+	*start_ftch_out = start_ftch;
+	*end_ftch_out = end_ftch;
+	*req_out = roi_len + start_ftch + end_ftch;
+}
+
+static void _dpu_plane_setup_scaler_qseed4(const struct dpu_sw_pipe_cfg *pipe_cfg,
+					   const struct drm_rect *total_src,
+					   const struct drm_rect *total_dst,
+					   struct dpu_hw_scaler3_cfg *scale_cfg,
+					   struct dpu_hw_pixel_ext *pixel_ext,
+					   u32 hsub, u32 vsub)
+{
+	u32 total_src_w = drm_rect_width(total_src);
+	u32 total_src_h = drm_rect_height(total_src);
+	u32 total_dst_w = drm_rect_width(total_dst);
+	u32 total_dst_h = drm_rect_height(total_dst);
+	u32 pipe_src_w = drm_rect_width(&pipe_cfg->src_rect);
+	u32 pipe_src_h = drm_rect_height(&pipe_cfg->src_rect);
+	u32 pipe_dst_w = drm_rect_width(&pipe_cfg->dst_rect);
+	u32 pipe_dst_h = drm_rect_height(&pipe_cfg->dst_rect);
+	s64 dst_off_x = (s64)pipe_cfg->dst_rect.x1 - total_dst->x1;
+	s64 dst_off_y = (s64)pipe_cfg->dst_rect.y1 - total_dst->y1;
+	s64 src_off_x = (s64)pipe_cfg->src_rect.x1 - total_src->x1;
+	s64 src_off_y = (s64)pipe_cfg->src_rect.y1 - total_src->y1;
+	u32 step_x_y, step_y_y;
+	unsigned int i;
+
+	step_x_y = mult_frac(PHASE_STEP_UNIT_SCALE, total_src_w, total_dst_w);
+	step_y_y = mult_frac(PHASE_STEP_UNIT_SCALE, total_src_h, total_dst_h);
+
+	for (i = 0; i < DPU_MAX_PLANES; i++) {
+		bool is_uv = (i == DPU_SSPP_COMP_1_2 || i == DPU_SSPP_COMP_2);
+		u32 sx = is_uv ? hsub : 1;
+		u32 sy = is_uv ? vsub : 1;
+		u32 step_x = step_x_y / sx;
+		u32 step_y = step_y_y / sy;
+		u32 roi_w = pipe_src_w / sx;
+		u32 roi_h = pipe_src_h / sy;
+		u32 req_w, req_h;
+
+		scale_cfg->phase_step_x[i] = step_x;
+		scale_cfg->phase_step_y[i] = step_y;
+
+		_dpu_plane_qseed4_calc_axis(step_x, DPU_QSEED4_3_4_PRELOAD_H,
+					    dst_off_x, pipe_dst_w,
+					    div_s64(src_off_x, sx), roi_w,
+					    total_src_w / sx,
+					    &scale_cfg->preload_x[i],
+					    &scale_cfg->init_phase_x[i],
+					    &pixel_ext->left_ftch[i],
+					    &pixel_ext->right_ftch[i],
+					    &req_w);
+
+		_dpu_plane_qseed4_calc_axis(step_y, DPU_QSEED4_3_4_PRELOAD_V,
+					    dst_off_y, pipe_dst_h,
+					    div_s64(src_off_y, sy), roi_h,
+					    total_src_h / sy,
+					    &scale_cfg->preload_y[i],
+					    &scale_cfg->init_phase_y[i],
+					    &pixel_ext->top_ftch[i],
+					    &pixel_ext->btm_ftch[i],
+					    &req_h);
+
+		scale_cfg->src_width[i] = req_w;
+		scale_cfg->src_height[i] = req_h;
+
+		pixel_ext->roi_w[i] = roi_w;
+		pixel_ext->roi_h[i] = roi_h;
+		pixel_ext->num_ext_pxls_left[i] = pixel_ext->left_ftch[i];
+		pixel_ext->num_ext_pxls_right[i] = pixel_ext->right_ftch[i];
+		pixel_ext->num_ext_pxls_top[i] = pixel_ext->top_ftch[i];
+		pixel_ext->num_ext_pxls_btm[i] = pixel_ext->btm_ftch[i];
+	}
+
+	scale_cfg->dst_width = pipe_dst_w;
+	scale_cfg->dst_height = pipe_dst_h;
+	scale_cfg->y_rgb_filter_cfg = DPU_SCALE_BIL;
+	scale_cfg->uv_filter_cfg = DPU_SCALE_BIL;
+	scale_cfg->alpha_filter_cfg = DPU_SCALE_ALPHA_BIL;
+	scale_cfg->lut_flag = 0;
+	scale_cfg->blend_cfg = 1;
+	scale_cfg->enable = 1;
+}
+
 static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
 		const struct msm_format *fmt, bool color_fill,
-		struct dpu_sw_pipe_cfg *pipe_cfg)
+		struct dpu_sw_pipe_cfg *pipe_cfg,
+		const struct drm_rect *total_src,
+		const struct drm_rect *total_dst)
 {
 	struct dpu_hw_sspp *pipe_hw = pipe->sspp;
 	const struct drm_format_info *info = drm_format_info(fmt->pixel_format);
@@ -541,20 +682,35 @@ static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
 	memset(&scaler3_cfg, 0, sizeof(scaler3_cfg));
 	memset(&pixel_ext, 0, sizeof(pixel_ext));
 
-	/* don't chroma subsample if decimating */
-	/* update scaler. calculate default config for QSEED3 */
-	_dpu_plane_setup_scaler3(pipe_hw,
-			src_width,
-			src_height,
-			dst_width,
-			dst_height,
-			&scaler3_cfg, fmt,
-			info->hsub, info->vsub,
-			pipe_cfg->rotation);
+	if (!color_fill && total_src && total_dst &&
+	    dst_width && dst_height &&
+	    drm_rect_width(total_dst) && drm_rect_height(total_dst) &&
+	    (MSM_FORMAT_IS_YUV(fmt) ||
+	     drm_rect_width(total_src) != drm_rect_width(total_dst) ||
+	     drm_rect_height(total_src) != drm_rect_height(total_dst)) &&
+	    pipe_hw->cap->sblk->scaler_blk.version == SSPP_SCALER_VER(3, 4) &&
+	    !drm_rotation_90_or_270(pipe_cfg->rotation) &&
+	    !(pipe_cfg->rotation & DRM_MODE_REFLECT_MASK)) {
+		_dpu_plane_setup_scaler_qseed4(pipe_cfg, total_src, total_dst,
+					       &scaler3_cfg, &pixel_ext,
+					       info->hsub, info->vsub);
+	} else {
+		/* don't chroma subsample if decimating */
+		/* update scaler. calculate default config for QSEED3 */
+		_dpu_plane_setup_scaler3(pipe_hw,
+					 src_width,
+					 src_height,
+					 dst_width,
+					 dst_height,
+					 &scaler3_cfg, fmt,
+					 info->hsub, info->vsub,
+					 pipe_cfg->rotation);
 
-	/* configure pixel extension based on scalar config */
-	_dpu_plane_setup_pixel_ext(&scaler3_cfg, &pixel_ext,
-			src_width, src_height, info->hsub, info->vsub);
+		/* configure pixel extension based on scalar config */
+		_dpu_plane_setup_pixel_ext(&scaler3_cfg, &pixel_ext,
+					   src_width, src_height,
+					   info->hsub, info->vsub);
+	}
 
 	if (pipe_hw->ops.setup_pe)
 		pipe_hw->ops.setup_pe(pipe_hw,
@@ -602,7 +758,7 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
 	if (pipe->sspp->ops.setup_rects)
 		pipe->sspp->ops.setup_rects(pipe, &pipe_cfg);
 
-	_dpu_plane_setup_scaler(pipe, fmt, true, &pipe_cfg);
+	_dpu_plane_setup_scaler(pipe, fmt, true, &pipe_cfg, NULL, NULL);
 }
 
 /**
@@ -1465,6 +1621,8 @@ void dpu_plane_set_error(struct drm_plane *plane, bool error)
 static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
 				       struct dpu_sw_pipe *pipe,
 				       struct dpu_sw_pipe_cfg *pipe_cfg,
+				       const struct drm_rect *total_src,
+				       const struct drm_rect *total_dst,
 				       const struct msm_format *fmt,
 				       int frame_rate,
 				       struct dpu_hw_fmt_layout *layout)
@@ -1492,7 +1650,8 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
 				pipe_cfg);
 	}
 
-	_dpu_plane_setup_scaler(pipe, fmt, false, pipe_cfg);
+	_dpu_plane_setup_scaler(pipe, fmt, false, pipe_cfg,
+				total_src, total_dst);
 
 	if (pipe->sspp->ops.setup_multirect)
 		pipe->sspp->ops.setup_multirect(
@@ -1544,6 +1703,7 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	bool is_rt_pipe;
 	const struct msm_format *fmt =
 		msm_framebuffer_format(fb);
+	struct drm_rect total_src, total_dst;
 	int i;
 
 	pstate->pending = true;
@@ -1559,11 +1719,20 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 			crtc->base.id, DRM_RECT_ARG(&state->dst),
 			&fmt->pixel_format, MSM_FORMAT_IS_UBWC(fmt));
 
+	drm_rect_fp_to_int(&total_src, &state->src);
+	drm_rect_rotate(&total_src, fb->width, fb->height, state->rotation);
+	total_dst = state->dst;
+
 	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		bool single_stage = (i < PIPES_PER_STAGE);
+
 		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
 			continue;
 		dpu_plane_sspp_update_pipe(plane, &pstate->pipe[i],
-					   &pstate->pipe_cfg[i], fmt,
+					   &pstate->pipe_cfg[i],
+					   single_stage ? &total_src : NULL,
+					   single_stage ? &total_dst : NULL,
+					   fmt,
 					   drm_mode_vrefresh(&crtc->mode),
 					   &pstate->layout);
 	}
