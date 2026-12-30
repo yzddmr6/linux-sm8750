@@ -10,12 +10,15 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/device-id/of.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
@@ -34,6 +37,10 @@ struct novatek {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
 	struct backlight_device *backlight;
+	/* protects prepared, cabc_mode, and CABC writes vs unprepare */
+	struct mutex cabc_lock;
+	bool prepared;
+	u8 cabc_mode;
 };
 
 struct panel_desc {
@@ -51,6 +58,7 @@ struct panel_desc {
 
 	bool is_dual_dsi;
 	bool has_dcs_backlight;
+	bool has_cabc;
 	bool reset_initially_deasserted;
 	const struct drm_panel_funcs *panel_funcs;
 };
@@ -518,6 +526,140 @@ static int csot_xn242_off(struct novatek *ctx)
 	return dsi_ctx.accum_err;
 }
 
+/* Index matches MIPI DCS WRCABC (0x55) parameter byte (0x00..0x03). */
+static const char * const novatek_cabc_modes[] = {
+	[0] = "off",
+	[1] = "ui",
+	[2] = "still",
+	[3] = "video",
+};
+
+/*
+ * Switch XN242 CABC mode using the stock dtbo LP command sequence
+ * (page 0x10, disable CMD2 reload, MIPI DCS WRCABC 0x55).
+ * Uses to_primary_dsi() (DSI1 in bonded dual-DSI mode), matching
+ * novatek_prepare() and csot_xn242_on().
+ */
+static int csot_xn242_set_cabc(struct novatek *ctx, u8 mode)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = to_primary_dsi(ctx) };
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE,
+					 mode);
+
+	return dsi_ctx.accum_err;
+}
+
+static void csot_xn242_cabc_prepare(struct novatek *ctx)
+{
+	mutex_lock(&ctx->cabc_lock);
+	if (ctx->cabc_mode) {
+		int ret = csot_xn242_set_cabc(ctx, ctx->cabc_mode);
+
+		if (ret < 0) {
+			dev_warn(&ctx->dsi[0]->dev,
+				 "failed to restore CABC mode %s: %d\n",
+				 novatek_cabc_modes[ctx->cabc_mode], ret);
+			ctx->cabc_mode = 0;
+		}
+	}
+	ctx->prepared = true;
+	mutex_unlock(&ctx->cabc_lock);
+}
+
+static void csot_xn242_cabc_unprepare(struct novatek *ctx)
+{
+	mutex_lock(&ctx->cabc_lock);
+	ctx->prepared = false;
+	mutex_unlock(&ctx->cabc_lock);
+}
+
+static ssize_t cabc_mode_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct novatek *ctx = dev_get_drvdata(dev);
+	u8 mode;
+
+	mutex_lock(&ctx->cabc_lock);
+	mode = ctx->cabc_mode;
+	mutex_unlock(&ctx->cabc_lock);
+
+	return sysfs_emit(buf, "%s\n", novatek_cabc_modes[mode]);
+}
+
+static ssize_t cabc_mode_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct novatek *ctx = dev_get_drvdata(dev);
+	int mode, ret = 0;
+
+	mode = sysfs_match_string(novatek_cabc_modes, buf);
+	if (mode < 0)
+		return mode;
+
+	mutex_lock(&ctx->cabc_lock);
+	if (mode != ctx->cabc_mode) {
+		if (ctx->prepared)
+			ret = csot_xn242_set_cabc(ctx, mode);
+		if (!ret)
+			ctx->cabc_mode = mode;
+	}
+	mutex_unlock(&ctx->cabc_lock);
+
+	if (ret)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR_RW(cabc_mode);
+
+static ssize_t cabc_available_modes_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	int len = 0;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(novatek_cabc_modes); i++)
+		len += sysfs_emit_at(buf, len, "%s%s", i ? " " : "",
+				     novatek_cabc_modes[i]);
+
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(cabc_available_modes);
+
+static struct attribute *novatek_cabc_attrs[] = {
+	&dev_attr_cabc_mode.attr,
+	&dev_attr_cabc_available_modes.attr,
+	NULL,
+};
+
+static umode_t novatek_cabc_is_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct novatek *ctx = dev_get_drvdata(dev);
+
+	if (!ctx->desc->has_cabc)
+		return 0;
+
+	return attr->mode;
+}
+
+static const struct attribute_group novatek_cabc_group = {
+	.attrs = novatek_cabc_attrs,
+	.is_visible = novatek_cabc_is_visible,
+};
+
+static const struct attribute_group *novatek_groups[] = {
+	&novatek_cabc_group,
+	NULL,
+};
+
 /*
  * Supply sequence of the XN242 module, taken from the vendor kernel: the panel
  * power sequence (vddio, then 2 ms; 5 ms before vddio goes off) and the
@@ -601,6 +743,8 @@ static int csot_xn242_prepare(struct drm_panel *panel)
 	if (ret < 0)
 		goto err;
 
+	csot_xn242_cabc_prepare(ctx);
+
 	return 0;
 
 err:
@@ -614,6 +758,8 @@ static int csot_xn242_unprepare(struct drm_panel *panel)
 	struct novatek *ctx = to_novatek(panel);
 	struct device *dev = &ctx->dsi[0]->dev;
 	int ret;
+
+	csot_xn242_cabc_unprepare(ctx);
 
 	ret = csot_xn242_off(ctx);
 	if (ret < 0)
@@ -688,6 +834,8 @@ static int novatek_probe(struct mipi_dsi_device *dsi)
 				   DRM_MODE_CONNECTOR_DSI);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
+
+	mutex_init(&ctx->cabc_lock);
 
 	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(novatek_supplies),
 					    novatek_supplies, &ctx->supplies);
@@ -791,6 +939,7 @@ static const struct panel_desc csot_xn242_desc = {
 	.modes = csot_xn242_modes,
 	.num_modes = ARRAY_SIZE(csot_xn242_modes),
 	.is_dual_dsi = true,
+	.has_cabc = true,
 	.reset_initially_deasserted = true,
 	.panel_funcs = &csot_xn242_panel_funcs,
 };
@@ -807,6 +956,7 @@ static struct mipi_dsi_driver novatek_driver = {
 	.driver = {
 		.name = "panel-novatek-nt36536",
 		.of_match_table = novatek_of_match,
+		.dev_groups = novatek_groups,
 	},
 };
 module_mipi_dsi_driver(novatek_driver);

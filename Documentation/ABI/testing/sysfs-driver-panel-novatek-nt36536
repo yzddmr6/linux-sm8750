@@ -1,0 +1,21 @@
+What:		/sys/bus/mipi-dsi/devices/<dsi-dev>/cabc_mode
+Date:		December 2026
+Contact:	https://github.com/yzddmr6/linux-sm8750
+Description:	Read or set the Content Adaptive Brightness Control (CABC) mode
+		on supported Novatek NT36536 panels (currently CSOT XN242).
+		Valid values are listed in cabc_available_modes: "off", "ui",
+		"still", and "video". Defaults to "off". Writes while the panel
+		is unprepared are cached and applied on the next prepare. If
+		restoring a cached mode fails during prepare, a warning is
+		logged, panel enable proceeds, and cabc_mode resets to "off" to
+		match the panel hardware state (allowing userspace to retry).
+Users:		Manual sysfs configuration and downstream OnePlus Pad 2 Pro
+		(OPD2413) display/power management tools.
+
+What:		/sys/bus/mipi-dsi/devices/<dsi-dev>/cabc_available_modes
+Date:		December 2026
+Contact:	https://github.com/yzddmr6/linux-sm8750
+Description:	Space-separated list of CABC modes accepted by cabc_mode on
+		this panel ("off ui still video").
+Users:		Manual sysfs configuration and downstream OnePlus Pad 2 Pro
+		(OPD2413) display/power management tools.
