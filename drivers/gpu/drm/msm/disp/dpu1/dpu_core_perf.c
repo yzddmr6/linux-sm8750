@@ -90,11 +90,14 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 	struct drm_plane *plane;
 	struct dpu_plane_state *pstate;
 	struct drm_display_mode *mode;
+	const struct dpu_crtc_state *dpu_cstate = to_dpu_crtc_state(state);
 	u64 mode_clk;
 
 	mode = &state->adjusted_mode;
 
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+	if (dpu_cstate->num_mixers > 1)
+		mode_clk = div_u64(mode_clk, dpu_cstate->num_mixers);
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		pstate = to_dpu_plane_state(plane->state);
