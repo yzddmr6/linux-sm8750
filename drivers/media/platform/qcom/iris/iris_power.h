@@ -6,8 +6,11 @@
 #ifndef __IRIS_POWER_H__
 #define __IRIS_POWER_H__
 
+struct iris_core;
 struct iris_inst;
 
+/* Caller must hold core->lock with the VPU powered on. */
+int iris_update_icc_bw_locked(struct iris_core *core);
 int iris_scale_power(struct iris_inst *inst);
 
 #endif

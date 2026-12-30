@@ -39,14 +39,13 @@ exit:
 	return icc_bw;
 }
 
-static int iris_set_interconnects(struct iris_inst *inst)
+int iris_update_icc_bw_locked(struct iris_core *core)
 {
-	struct iris_core *core = inst->core;
 	struct iris_inst *instance;
 	u64 total_bw_ddr = 0;
-	int ret;
 
-	mutex_lock(&core->lock);
+	lockdep_assert_held(&core->lock);
+
 	list_for_each_entry(instance, &core->instances, list) {
 		if (!instance->max_input_data_size)
 			continue;
@@ -54,8 +53,16 @@ static int iris_set_interconnects(struct iris_inst *inst)
 		total_bw_ddr += instance->power.icc_bw;
 	}
 
-	ret = iris_set_icc_bw(core, total_bw_ddr);
+	return iris_set_icc_bw(core, total_bw_ddr);
+}
 
+static int iris_set_interconnects(struct iris_inst *inst)
+{
+	struct iris_core *core = inst->core;
+	int ret;
+
+	mutex_lock(&core->lock);
+	ret = iris_update_icc_bw_locked(core);
 	mutex_unlock(&core->lock);
 
 	return ret;

@@ -8,6 +8,7 @@
 #include "iris_core.h"
 #include "iris_ctrls.h"
 #include "iris_firmware.h"
+#include "iris_power.h"
 #include "iris_state.h"
 #include "iris_vpu_common.h"
 
@@ -95,6 +96,10 @@ int iris_core_init(struct iris_core *core)
 	ret = iris_hfi_core_init(core);
 	if (ret)
 		goto error_unload_fw;
+
+	ret = iris_update_icc_bw_locked(core);
+	if (ret)
+		dev_warn(core->dev, "failed to restore interconnect bw: %d\n", ret);
 
 	iris_release_core_lock(core);
 

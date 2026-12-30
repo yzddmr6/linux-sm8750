@@ -8,6 +8,7 @@
 #include "iris_firmware.h"
 #include "iris_core.h"
 #include "iris_hfi_common.h"
+#include "iris_power.h"
 #include "iris_vpu_common.h"
 
 u32 iris_hfi_get_v4l2_color_primaries(u32 hfi_primaries)
@@ -171,6 +172,10 @@ int iris_hfi_pm_resume(struct iris_core *core)
 	ret = ops->sys_interframe_powercollapse(core);
 	if (ret)
 		goto err_suspend_hw;
+
+	ret = iris_update_icc_bw_locked(core);
+	if (ret)
+		dev_warn(core->dev, "failed to restore interconnect bw: %d\n", ret);
 
 	return 0;
 

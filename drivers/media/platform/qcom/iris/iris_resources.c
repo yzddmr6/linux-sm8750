@@ -54,13 +54,15 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
 
 			core->icc_tbl[i].avg_bw = bw_kbps;
 			core->icc_tbl[i].peak_bw = bw_kbps * icc_ib_multiplier;
-
-			core->power.icc_bw = bw_kbps;
 			break;
 		}
 	}
 
-	return icc_bulk_set_bw(core->icc_count, core->icc_tbl);
+	ret = icc_bulk_set_bw(core->icc_count, core->icc_tbl);
+	if (!ret && i < core->icc_count)
+		core->power.icc_bw = bw_kbps;
+
+	return ret;
 }
 
 int iris_unset_icc_bw(struct iris_core *core)
