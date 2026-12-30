@@ -4141,6 +4141,11 @@
 						opp-hz = /bits/ 64 <575000000>;
 						required-opps = <&rpmhpd_opp_nom_l1>;
 					};
+
+					opp-660000000 {
+						opp-hz = /bits/ 64 <660000000>;
+						required-opps = <&rpmhpd_opp_turbo>;
+					};
 				};
 			};
 
