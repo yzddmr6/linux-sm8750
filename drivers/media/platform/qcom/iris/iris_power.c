@@ -65,10 +65,11 @@ static int iris_vote_interconnects(struct iris_inst *inst)
 {
 	struct icc_vote_data *vote_data = &inst->icc_data;
 	struct v4l2_format *inp_f = inst->fmt_src;
+	u32 fps = max(inst->frame_rate, inst->operating_rate);
 
 	vote_data->width = inp_f->fmt.pix_mp.width;
 	vote_data->height = inp_f->fmt.pix_mp.height;
-	vote_data->fps = DEFAULT_FPS;
+	vote_data->fps = fps ? fps : DEFAULT_FPS;
 
 	inst->power.icc_bw = iris_calc_bw(inst, vote_data);
 

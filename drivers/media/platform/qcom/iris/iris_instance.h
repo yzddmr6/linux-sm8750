@@ -58,6 +58,10 @@ struct iris_hfi_session_ops;
  * @last_buffer_dequeued: a flag to indicate that last buffer is sent by driver
  * @last_buf_ns: start time of received input buffer for current one second FPS window
  * @frame_counter: input buffer counter for current one second FPS window
+ * @cap_last_buf_ns: start time of completed capture buffer for current one second FPS window
+ * @cap_frame_counter: completed capture buffer counter for current one second FPS window
+ * @input_frame_rate: measured input buffer rate from the last one second window
+ * @cap_frame_rate: measured capture completion rate from the last one second window
  * @frame_rate: frame rate of current instance
  * @operating_rate: operating rate of current instance
  * @hfi_rc_type: rate control type
@@ -106,6 +110,10 @@ struct iris_inst {
 	bool				last_buffer_dequeued;
 	u64				last_buf_ns;
 	u32				frame_counter;
+	u64				cap_last_buf_ns;
+	u32				cap_frame_counter;
+	u32				input_frame_rate;
+	u32				cap_frame_rate;
 	u32				frame_rate;
 	u32				operating_rate;
 	u32				hfi_rc_type;

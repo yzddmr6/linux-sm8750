@@ -53,6 +53,8 @@ void iris_helper_buffers_done(struct iris_inst *inst, unsigned int type,
 			      enum vb2_buffer_state state);
 int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush);
 int iris_check_core_mbpf(struct iris_inst *inst);
+void iris_update_fps_window(struct iris_inst *inst, u64 *last_ns,
+			    u32 *counter, u32 *rate);
 int iris_check_core_mbps(struct iris_inst *inst);
 bool is_rotation_90_or_270(struct iris_inst *inst);
 

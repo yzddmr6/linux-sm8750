@@ -223,13 +223,21 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 	if (ret)
 		goto error;
 
-	iris_flush_deferred_buffers(inst, buffer_type);
-
-	return 0;
+	goto exit;
 
 error:
 	iris_kill_session(inst);
+exit:
 	iris_flush_deferred_buffers(inst, buffer_type);
+	if (inst->domain == DECODER) {
+		if (buffer_type == BUF_INPUT) {
+			inst->frame_counter = 0;
+			inst->input_frame_rate = 0;
+		} else {
+			inst->cap_frame_counter = 0;
+			inst->cap_frame_rate = 0;
+		}
+	}
 
 	return ret;
 }

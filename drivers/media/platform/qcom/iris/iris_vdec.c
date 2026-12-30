@@ -393,6 +393,9 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 		return ret;
 
 	inst->frame_counter = 0;
+	inst->cap_frame_counter = 0;
+	inst->input_frame_rate = 0;
+	inst->cap_frame_rate = 0;
 
 	return iris_process_streamon_input(inst);
 }
@@ -436,7 +439,6 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
 	struct iris_buffer *buf = to_iris_buffer(vbuf);
 	struct vb2_buffer *vb2 = &vbuf->vb2_buf;
-	u64 cur_buf_ns, delta_ns;
 	struct vb2_queue *q;
 	int ret;
 
@@ -453,21 +455,10 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		return 0;
 	}
 
-	if (buf->type == BUF_INPUT) {
-		cur_buf_ns = ktime_get_ns();
-
-		if (!inst->frame_counter)
-			inst->last_buf_ns = cur_buf_ns;
-
-		inst->frame_counter++;
-		delta_ns = cur_buf_ns - inst->last_buf_ns;
-
-		if (delta_ns >= NSEC_PER_SEC) {
-			inst->frame_rate = clamp_t(u32, inst->frame_counter, DEFAULT_FPS,
-						   MAXIMUM_FPS);
-			inst->frame_counter = 0;
-		}
-	}
+	if (buf->type == BUF_INPUT)
+		iris_update_fps_window(inst, &inst->last_buf_ns,
+				       &inst->frame_counter,
+				       &inst->input_frame_rate);
 
 	iris_scale_power(inst);
 

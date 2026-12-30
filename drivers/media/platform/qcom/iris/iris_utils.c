@@ -148,3 +148,24 @@ bool is_rotation_90_or_270(struct iris_inst *inst)
 	return inst->fw_caps[ROTATION].value == 90 ||
 		inst->fw_caps[ROTATION].value == 270;
 }
+
+void iris_update_fps_window(struct iris_inst *inst, u64 *last_ns,
+			    u32 *counter, u32 *rate)
+{
+	u64 cur_ns = ktime_get_ns();
+	u64 delta_ns;
+
+	if (!*counter)
+		*last_ns = cur_ns;
+
+	(*counter)++;
+	delta_ns = cur_ns - *last_ns;
+	if (delta_ns >= NSEC_PER_SEC) {
+		*rate = div64_u64((u64)*counter * NSEC_PER_SEC, delta_ns);
+		inst->frame_rate = clamp_t(u32,
+					   max(inst->input_frame_rate,
+					       inst->cap_frame_rate),
+					   DEFAULT_FPS, MAXIMUM_FPS);
+		*counter = 0;
+	}
+}

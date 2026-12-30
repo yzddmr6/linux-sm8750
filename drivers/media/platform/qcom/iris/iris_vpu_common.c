@@ -472,6 +472,7 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 	u64 fw_cycles, fw_vpp_cycles;
 	u64 vsp_cycles, vpp_cycles;
 	u32 fps = inst->frame_rate;
+	u32 mb_cycles_vpp = caps->mb_cycles_vpp;
 
 	width = max(inp_f->fmt.pix_mp.width, inst->crop.width);
 	height = max(inp_f->fmt.pix_mp.height, inst->crop.height);
@@ -482,7 +483,15 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 	fw_cycles = fps * caps->mb_cycles_fw;
 	fw_vpp_cycles = fps * caps->mb_cycles_fw_vpp;
 
-	vpp_cycles = mult_frac(mbs_per_second, caps->mb_cycles_vpp, (u32)inst->fw_caps[PIPE].value);
+	/*
+	 * Empirical SM8750 (VPU 3.5) calibration: reference-heavy 4K60 AV1
+	 * decoding requires ~296 cycles/MB (~1.5x the generic 200 cycles/MB
+	 * VPP budget).
+	 */
+	if (inst->domain == DECODER && inst->codec == V4L2_PIX_FMT_AV1)
+		mb_cycles_vpp = mb_cycles_vpp * 3 / 2;
+
+	vpp_cycles = mult_frac(mbs_per_second, mb_cycles_vpp, (u32)inst->fw_caps[PIPE].value);
 	/* 21 / 20 is minimum overhead factor */
 	vpp_cycles += max(div_u64(vpp_cycles, 20), fw_vpp_cycles);
 
