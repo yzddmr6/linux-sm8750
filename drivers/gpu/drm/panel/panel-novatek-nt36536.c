@@ -637,6 +637,45 @@ static const struct drm_display_mode csot_xn242_modes[] = {
 		.vtotal = 2400 + 26 + 2 + 230,
 		.type = DRM_MODE_TYPE_DRIVER,
 	},
+	/*
+	 * Modes are grouped by horizontal porch family (120/60/30 Hz with
+	 * H=50/32/64; 90/50/48 Hz below with H=210/80/160).
+	 *
+	 * The OPD2413 stock dtbo_a drives all modes from one 1362553947 Hz
+	 * 4-lane RGB888 dual-DSI bit clock (total compressed pclk = bit_clk/3)
+	 * with 3:1 DSC 1.2 (DIV_ROUND_UP(1696 * 8, 24) = 566 compressed active
+	 * cycles/link). Each added .clock (kHz) computes
+	 * round(bit_clk * h_uncomp_link / (3000 * h_dsc_link)) via
+	 * ((bit_clk * h_uncomp_link) / (1500 * h_dsc_link) + 1) / 2, where
+	 * 1500 = 3000 / 2 implements round-half-up without extra headers or
+	 * touching the existing 120/90 Hz entries.
+	 */
+	{
+		.clock = (1362553947ULL * (1696 + 50 + 32 + 64) /
+			  (1500ULL * (566 + 50 + 32 + 64)) + 1ULL) / 2ULL,
+		.hdisplay = 1696 * 2,
+		.hsync_start = (1696 + 50) * 2,
+		.hsync_end = (1696 + 50 + 32) * 2,
+		.htotal = (1696 + 50 + 32 + 64) * 2,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 2684,
+		.vsync_end = 2400 + 2684 + 2,
+		.vtotal = 2400 + 2684 + 2 + 230,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
+		.clock = (1362553947ULL * (1696 + 50 + 32 + 64) /
+			  (1500ULL * (566 + 50 + 32 + 64)) + 1ULL) / 2ULL,
+		.hdisplay = 1696 * 2,
+		.hsync_start = (1696 + 50) * 2,
+		.hsync_end = (1696 + 50 + 32) * 2,
+		.htotal = (1696 + 50 + 32 + 64) * 2,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 8000,
+		.vsync_end = 2400 + 8000 + 2,
+		.vtotal = 2400 + 8000 + 2 + 230,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
 	{
 		.clock = (1696 + 210 + 80 + 160) * 2 * (2400 + 26 + 2 + 52) * 90 / 1000,
 		.hdisplay = 1696 * 2,
@@ -647,6 +686,32 @@ static const struct drm_display_mode csot_xn242_modes[] = {
 		.vsync_start = 2400 + 26,
 		.vsync_end = 2400 + 26 + 2,
 		.vtotal = 2400 + 26 + 2 + 52,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
+		.clock = (1362553947ULL * (1696 + 210 + 80 + 160) /
+			  (1500ULL * (566 + 210 + 80 + 160)) + 1ULL) / 2ULL,
+		.hdisplay = 1696 * 2,
+		.hsync_start = (1696 + 210) * 2,
+		.hsync_end = (1696 + 210 + 80) * 2,
+		.htotal = (1696 + 210 + 80 + 160) * 2,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 2010,
+		.vsync_end = 2400 + 2010 + 2,
+		.vtotal = 2400 + 2010 + 2 + 52,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
+		.clock = (1362553947ULL * (1696 + 210 + 80 + 160) /
+			  (1500ULL * (566 + 210 + 80 + 160)) + 1ULL) / 2ULL,
+		.hdisplay = 1696 * 2,
+		.hsync_start = (1696 + 210) * 2,
+		.hsync_end = (1696 + 210 + 80) * 2,
+		.htotal = (1696 + 210 + 80 + 160) * 2,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 2196,
+		.vsync_end = 2400 + 2196 + 2,
+		.vtotal = 2400 + 2196 + 2 + 52,
 		.type = DRM_MODE_TYPE_DRIVER,
 	},
 };
