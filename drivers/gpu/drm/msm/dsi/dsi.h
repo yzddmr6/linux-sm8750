@@ -79,6 +79,15 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host);
 int msm_dsi_host_reset_after_phy_sync(struct mipi_dsi_host *host);
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
+bool msm_dsi_host_supports_seamless_mode_switch(struct mipi_dsi_host *host,
+						bool is_bonded_dsi,
+						const struct drm_display_mode *mode);
+int msm_dsi_host_seamless_mode_update(struct mipi_dsi_host *host,
+				      bool is_bonded_dsi,
+				      const struct drm_display_mode *mode);
+void msm_dsi_host_seamless_mode_commit_done(struct mipi_dsi_host *host);
+void msm_dsi_host_seamless_mode_rollback(struct mipi_dsi_host *host,
+					 bool is_bonded_dsi);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);
 unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);

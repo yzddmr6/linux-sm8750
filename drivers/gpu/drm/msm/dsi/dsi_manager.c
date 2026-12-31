@@ -3,6 +3,9 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/cleanup.h>
+
+#include <drm/drm_atomic.h>
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
@@ -473,15 +476,153 @@ static int dsi_mgr_bridge_attach(struct drm_bridge *bridge,
 				 bridge, flags);
 }
 
+static bool dsi_mgr_next_bridge_supports_seamless(struct drm_bridge *bridge,
+						  const struct drm_atomic_commit *state)
+{
+	struct drm_bridge *next_bridge __free(drm_bridge_put) =
+		drm_bridge_get_next_bridge(bridge);
+	struct drm_bridge_state *next_bridge_state;
+
+	if (!next_bridge)
+		return false;
+
+	next_bridge_state = drm_atomic_get_new_bridge_state(state, next_bridge);
+	return next_bridge_state && next_bridge_state->seamless_mode_switch;
+}
+
+static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
+				       struct drm_bridge_state *bridge_state,
+				       struct drm_crtc_state *crtc_state,
+				       struct drm_connector_state *conn_state)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+	struct drm_crtc_state *old_crtc_state;
+	bool is_bonded_dsi = IS_BONDED_DSI();
+
+	bridge_state->seamless_mode_switch = false;
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return 0;
+
+	if (!msm_dsi || !msm_dsi->host ||
+	    (is_bonded_dsi && (!other_dsi || !other_dsi->host)))
+		return 0;
+
+	if (!crtc_state || !crtc_state->state || !crtc_state->crtc)
+		return 0;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(crtc_state->state,
+						       crtc_state->crtc);
+	if (!old_crtc_state)
+		return 0;
+
+	if (!drm_atomic_crtc_is_seamless_mode_switch_candidate(old_crtc_state,
+							       crtc_state))
+		return 0;
+
+	if (!dsi_mgr_next_bridge_supports_seamless(bridge, crtc_state->state))
+		return 0;
+
+	if (!msm_dsi_host_supports_seamless_mode_switch(msm_dsi->host,
+							is_bonded_dsi,
+							&crtc_state->adjusted_mode))
+		return 0;
+
+	if (is_bonded_dsi &&
+	    !msm_dsi_host_supports_seamless_mode_switch(other_dsi->host,
+							is_bonded_dsi,
+							&crtc_state->adjusted_mode))
+		return 0;
+
+	bridge_state->seamless_mode_switch = true;
+	return 0;
+}
+
+static int
+dsi_mgr_bridge_seamless_mode_update(struct drm_bridge *bridge,
+				    const struct drm_display_mode *adjusted_mode)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+	bool is_bonded_dsi = IS_BONDED_DSI();
+	int ret;
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return 0;
+
+	if (!msm_dsi || !msm_dsi->host ||
+	    (is_bonded_dsi && (!other_dsi || !other_dsi->host)))
+		return -ENODEV;
+
+	ret = msm_dsi_host_seamless_mode_update(msm_dsi->host, is_bonded_dsi,
+						adjusted_mode);
+	if (ret)
+		return ret;
+
+	if (is_bonded_dsi) {
+		ret = msm_dsi_host_seamless_mode_update(other_dsi->host,
+							is_bonded_dsi,
+							adjusted_mode);
+		if (ret) {
+			msm_dsi_host_seamless_mode_rollback(msm_dsi->host,
+							    is_bonded_dsi);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void dsi_mgr_bridge_seamless_mode_commit_done(struct drm_bridge *bridge)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+	bool is_bonded_dsi = IS_BONDED_DSI();
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return;
+
+	if (msm_dsi && msm_dsi->host)
+		msm_dsi_host_seamless_mode_commit_done(msm_dsi->host);
+
+	if (is_bonded_dsi && other_dsi && other_dsi->host)
+		msm_dsi_host_seamless_mode_commit_done(other_dsi->host);
+}
+
+static void dsi_mgr_bridge_seamless_mode_rollback(struct drm_bridge *bridge)
+{
+	int id = dsi_mgr_bridge_get_id(bridge);
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+	bool is_bonded_dsi = IS_BONDED_DSI();
+
+	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+		return;
+
+	if (is_bonded_dsi && other_dsi && other_dsi->host)
+		msm_dsi_host_seamless_mode_rollback(other_dsi->host, is_bonded_dsi);
+
+	if (msm_dsi && msm_dsi->host)
+		msm_dsi_host_seamless_mode_rollback(msm_dsi->host, is_bonded_dsi);
+}
+
 static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.atomic_create_state = drm_atomic_helper_bridge_create_state,
 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.attach = dsi_mgr_bridge_attach,
+	.atomic_check = dsi_mgr_bridge_atomic_check,
 	.atomic_pre_enable = dsi_mgr_bridge_pre_enable,
 	.atomic_post_disable = dsi_mgr_bridge_post_disable,
 	.mode_set = dsi_mgr_bridge_mode_set,
 	.mode_valid = dsi_mgr_bridge_mode_valid,
+	.seamless_mode_update = dsi_mgr_bridge_seamless_mode_update,
+	.seamless_mode_commit_done = dsi_mgr_bridge_seamless_mode_commit_done,
+	.seamless_mode_rollback = dsi_mgr_bridge_seamless_mode_rollback,
 };
 
 /* initialize bridge */

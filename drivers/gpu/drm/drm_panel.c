@@ -198,6 +198,34 @@ static void panel_bridge_atomic_post_disable(struct drm_bridge *bridge,
 	drm_panel_unprepare(panel);
 }
 
+static int panel_bridge_atomic_check(struct drm_bridge *bridge,
+				     struct drm_bridge_state *bridge_state,
+				     struct drm_crtc_state *crtc_state,
+				     struct drm_connector_state *conn_state)
+{
+	struct drm_panel *panel = drm_bridge_to_panel(bridge);
+	struct drm_crtc_state *old_crtc_state;
+
+	bridge_state->seamless_mode_switch = false;
+
+	if (!crtc_state->state || !crtc_state->crtc)
+		return 0;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(crtc_state->state,
+						       crtc_state->crtc);
+	if (!old_crtc_state)
+		return 0;
+
+	if (drm_atomic_crtc_is_seamless_mode_switch_candidate(old_crtc_state,
+							      crtc_state) &&
+	    drm_panel_can_seamless_mode_switch(panel,
+					       &old_crtc_state->adjusted_mode,
+					       &crtc_state->adjusted_mode))
+		bridge_state->seamless_mode_switch = true;
+
+	return 0;
+}
+
 static int panel_bridge_get_modes(struct drm_bridge *bridge,
 				  struct drm_connector *connector)
 {
@@ -223,6 +251,7 @@ static const struct drm_bridge_funcs panel_bridge_bridge_funcs = {
 	.atomic_enable = panel_bridge_atomic_enable,
 	.atomic_disable = panel_bridge_atomic_disable,
 	.atomic_post_disable = panel_bridge_atomic_post_disable,
+	.atomic_check = panel_bridge_atomic_check,
 	.get_modes = panel_bridge_get_modes,
 	.atomic_create_state = drm_atomic_helper_bridge_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
@@ -889,6 +918,35 @@ int drm_panel_get_modes(struct drm_panel *panel,
 	return 0;
 }
 EXPORT_SYMBOL(drm_panel_get_modes);
+
+/**
+ * drm_panel_can_seamless_mode_switch - check whether a panel supports a
+ * seamless mode switch between two modes
+ * @panel: DRM panel
+ * @old_mode: currently active display mode
+ * @new_mode: target display mode
+ *
+ * Queries &drm_panel_funcs.can_seamless_mode_switch to determine whether
+ * @panel can transition from @old_mode to @new_mode without a full
+ * disable/unprepare/prepare/enable cycle.
+ *
+ * Return: true if the panel supports switching seamlessly from @old_mode to
+ * @new_mode, false otherwise.
+ */
+bool drm_panel_can_seamless_mode_switch(struct drm_panel *panel,
+					const struct drm_display_mode *old_mode,
+					const struct drm_display_mode *new_mode)
+{
+	if (!panel || !old_mode || !new_mode)
+		return false;
+
+	if (panel->funcs && panel->funcs->can_seamless_mode_switch)
+		return panel->funcs->can_seamless_mode_switch(panel, old_mode,
+							      new_mode);
+
+	return false;
+}
+EXPORT_SYMBOL(drm_panel_can_seamless_mode_switch);
 
 /**
  * drm_panel_get - Acquire a panel reference

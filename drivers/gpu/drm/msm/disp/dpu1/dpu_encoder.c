@@ -8,6 +8,7 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/cleanup.h>
 #include <linux/debugfs.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
@@ -15,6 +16,7 @@
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
@@ -751,6 +753,111 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	}
 
 	return false;
+}
+
+bool dpu_encoder_supports_seamless_mode_switch(struct drm_encoder *drm_enc,
+					       struct drm_atomic_commit *state)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct drm_connector *connector;
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_bridge *first_bridge __free(drm_bridge_put) = NULL;
+	unsigned int i;
+
+	if (!drm_enc || !state)
+		return false;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
+	if (!connector)
+		return false;
+
+	conn_state = drm_atomic_get_new_connector_state(state, connector);
+	if (!conn_state || !conn_state->crtc)
+		return false;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+	if (!crtc_state)
+		return false;
+
+	scoped_guard(mutex, &dpu_enc->enc_lock) {
+		if (!dpu_enc->enabled || !dpu_enc->num_phys_encs)
+			return false;
+
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+			if (!phys || !phys->ops.supports_seamless_mode_switch ||
+			    !phys->ops.seamless_mode_update ||
+			    !phys->ops.supports_seamless_mode_switch(phys,
+					&crtc_state->adjusted_mode))
+				return false;
+		}
+	}
+
+	first_bridge = drm_bridge_chain_get_first_bridge(drm_enc);
+	if (!first_bridge)
+		return false;
+
+	return drm_atomic_bridge_chain_supports_seamless_mode_switch(first_bridge, state);
+}
+
+int dpu_encoder_seamless_mode_update(struct drm_encoder *drm_enc,
+				     const struct drm_display_mode *adjusted_mode)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct drm_bridge *first_bridge __free(drm_bridge_put) = NULL;
+	unsigned int i;
+	int ret;
+
+	if (!drm_enc || !adjusted_mode)
+		return -EINVAL;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	first_bridge = drm_bridge_chain_get_first_bridge(drm_enc);
+	if (!first_bridge)
+		return -EINVAL;
+
+	ret = drm_bridge_chain_seamless_mode_update(first_bridge, adjusted_mode);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &dpu_enc->enc_lock) {
+		if (!dpu_enc->enabled) {
+			ret = -ENODEV;
+		} else {
+			for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+				struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+				if (phys && phys->ops.seamless_mode_update)
+					phys->ops.seamless_mode_update(phys, adjusted_mode);
+			}
+		}
+	}
+
+	if (ret) {
+		drm_bridge_chain_seamless_mode_rollback(first_bridge);
+		return ret;
+	}
+
+	return 0;
+}
+
+void dpu_encoder_seamless_mode_commit_done(struct drm_encoder *drm_enc)
+{
+	struct drm_bridge *first_bridge __free(drm_bridge_put) = NULL;
+
+	if (!drm_enc)
+		return;
+
+	first_bridge = drm_bridge_chain_get_first_bridge(drm_enc);
+	if (!first_bridge)
+		return;
+
+	drm_bridge_chain_seamless_mode_commit_done(first_bridge);
 }
 
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,

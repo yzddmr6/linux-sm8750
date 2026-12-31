@@ -748,6 +748,20 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 	kthread_queue_work(priv->kms->event_thread[crtc_id].worker, &fevent->work);
 }
 
+static void dpu_crtc_complete_seamless_mode(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_encoder *encoder;
+
+	if (!dpu_crtc->seamless_armed_mask)
+		return;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, dpu_crtc->seamless_armed_mask)
+		dpu_encoder_seamless_mode_commit_done(encoder);
+
+	dpu_crtc->seamless_armed_mask = 0;
+}
+
 /**
  * dpu_crtc_complete_commit - callback signalling completion of current commit
  * @crtc: Pointer to drm crtc object
@@ -755,6 +769,7 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+	dpu_crtc_complete_seamless_mode(crtc);
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -1160,6 +1175,32 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				crtc->state->encoder_mask)
 			dpu_encoder_prepare_for_kickoff(encoder);
 
+		if (cstate->seamless_mode_switch) {
+			u32 armed_mask = 0;
+
+			WARN_ON_ONCE(dpu_crtc->seamless_armed_mask);
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask) {
+				int ret;
+
+				ret = dpu_encoder_seamless_mode_update(encoder,
+								       &crtc->state->adjusted_mode);
+				if (ret) {
+					/*
+					 * Atomic commit tails cannot abort after swap_state;
+					 * atomic_check restricts encoder_mask to weight 1 and
+					 * dpu_encoder_seamless_mode_update() has already
+					 * rolled back the bridge chain to previous timings.
+					 */
+					DPU_ERROR("crtc%d enc%d seamless mode update failed: %d\n",
+						  crtc->base.id, encoder->base.id, ret);
+					break;
+				}
+				armed_mask |= drm_encoder_mask(encoder);
+			}
+			dpu_crtc->seamless_armed_mask = armed_mask;
+		}
+
 		dpu_vbif_clear_errors(dpu_kms);
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -1212,6 +1253,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->seamless_mode_switch = false;
 
 	return &cstate->base;
 }
@@ -1242,6 +1284,8 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	bool release_bandwidth = false;
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+
+	dpu_crtc_complete_seamless_mode(crtc);
 
 	/* If disable is triggered while in self refresh mode,
 	 * reset the encoder software state so that in enable
@@ -1567,9 +1611,73 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static void
+dpu_crtc_check_seamless_mode_switch(struct drm_crtc_state *old_crtc_state,
+				    struct drm_crtc_state *new_crtc_state)
+{
+	struct drm_crtc *crtc = new_crtc_state->crtc;
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(new_crtc_state);
+	const struct drm_display_mode *old_mode = &old_crtc_state->adjusted_mode;
+	const struct drm_display_mode *new_mode = &new_crtc_state->adjusted_mode;
+	struct drm_encoder *encoder;
+
+	if (!old_crtc_state->enable || !new_crtc_state->enable ||
+	    !drm_atomic_crtc_is_seamless_mode_switch_candidate(old_crtc_state,
+							       new_crtc_state) ||
+	    new_crtc_state->color_mgmt_changed ||
+	    new_crtc_state->async_flip)
+		return;
+
+	if (drm_crtc_in_clone_mode(old_crtc_state) ||
+	    drm_crtc_in_clone_mode(new_crtc_state))
+		return;
+
+	if (hweight32(new_crtc_state->encoder_mask) != 1 ||
+	    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask ||
+	    !old_crtc_state->connector_mask ||
+	    old_crtc_state->connector_mask != new_crtc_state->connector_mask)
+		return;
+
+	if (!cstate->num_mixers)
+		return;
+
+	if (old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->vdisplay != new_mode->vdisplay ||
+	    old_mode->flags != new_mode->flags ||
+	    (new_mode->flags & DRM_MODE_FLAG_INTERLACE) ||
+	    old_mode->picture_aspect_ratio != new_mode->picture_aspect_ratio)
+		return;
+
+	if (old_mode->htotal == new_mode->htotal &&
+	    old_mode->hsync_start == new_mode->hsync_start &&
+	    old_mode->hsync_end == new_mode->hsync_end &&
+	    old_mode->vtotal == new_mode->vtotal &&
+	    old_mode->vsync_start == new_mode->vsync_start &&
+	    old_mode->vsync_end == new_mode->vsync_end &&
+	    old_mode->hskew == new_mode->hskew)
+		return;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, new_crtc_state->encoder_mask) {
+		if (dpu_encoder_needs_modeset(encoder, new_crtc_state->state) ||
+		    !dpu_encoder_supports_seamless_mode_switch(encoder, new_crtc_state->state))
+			return;
+	}
+
+	cstate->seamless_mode_switch = true;
+	new_crtc_state->mode_changed = false;
+	DRM_DEBUG_ATOMIC("crtc%d: seamless mode switch %ux%u@%u -> %ux%u@%u\n",
+			 crtc->base.id,
+			 old_mode->hdisplay, old_mode->vdisplay,
+			 drm_mode_vrefresh(old_mode),
+			 new_mode->hdisplay, new_mode->vdisplay,
+			 drm_mode_vrefresh(new_mode));
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -1590,6 +1698,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	    !dpu_lutdma_ready(kms->lutdma))
 		return -EIO;
 
+
+	dpu_crtc_check_seamless_mode_switch(old_crtc_state, crtc_state);
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||

@@ -100,75 +100,65 @@
 #define INTF_CFG2_DCE_DATA_COMPRESS     BIT(12)
 
 
-static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
-		const struct dpu_hw_intf_timing_params *p,
-		const struct msm_format *fmt)
+struct dpu_hw_intf_timing_regs {
+	u32 hsync_period;
+	u32 vsync_period;
+	u32 display_v_start;
+	u32 display_v_end;
+	u32 active_h_end;
+	u32 active_v_start;
+	u32 active_v_end;
+	u32 hsync_ctl;
+	u32 display_hctl;
+	u32 active_hctl;
+	u32 display_data_hctl;
+	u32 active_data_hctl;
+};
+
+static void dpu_hw_intf_calc_timing_regs(const struct dpu_hw_intf *intf,
+					 const struct dpu_hw_intf_timing_params *p,
+					 struct dpu_hw_intf_timing_regs *regs)
 {
-	struct dpu_hw_blk_reg_map *c = &intf->hw;
-	u32 hsync_period, vsync_period;
-	u32 display_v_start, display_v_end;
 	u32 hsync_start_x, hsync_end_x;
 	u32 hsync_data_start_x, hsync_data_end_x;
-	u32 active_h_start, active_h_end;
-	u32 active_v_start, active_v_end;
-	u32 active_hctl, display_hctl, hsync_ctl;
-	u32 polarity_ctl, den_polarity;
-	u32 panel_format;
-	u32 intf_cfg, intf_cfg2 = 0;
-	u32 display_data_hctl = 0, active_data_hctl = 0;
+	u32 active_h_start;
 	u32 data_width;
-	bool dp_intf = false;
+	bool dp_intf = intf->cap->type == INTF_DP;
 
-	/* read interface_cfg */
-	intf_cfg = DPU_REG_READ(c, INTF_CONFIG);
+	memset(regs, 0, sizeof(*regs));
 
-	if (intf->cap->type == INTF_DP)
-		dp_intf = true;
+	regs->hsync_period = p->hsync_pulse_width + p->h_back_porch + p->width +
+		p->h_front_porch;
+	regs->vsync_period = p->vsync_pulse_width + p->v_back_porch + p->height +
+		p->v_front_porch;
 
-	hsync_period = p->hsync_pulse_width + p->h_back_porch + p->width +
-	p->h_front_porch;
-	vsync_period = p->vsync_pulse_width + p->v_back_porch + p->height +
-	p->v_front_porch;
-
-	display_v_start = ((p->vsync_pulse_width + p->v_back_porch) *
-	hsync_period) + p->hsync_skew;
-	display_v_end = ((vsync_period - p->v_front_porch) * hsync_period) +
-	p->hsync_skew - 1;
+	regs->display_v_start = ((p->vsync_pulse_width + p->v_back_porch) *
+		regs->hsync_period) + p->hsync_skew;
+	regs->display_v_end = ((regs->vsync_period - p->v_front_porch) *
+		regs->hsync_period) + p->hsync_skew - 1;
 
 	hsync_start_x = p->h_back_porch + p->hsync_pulse_width;
-	hsync_end_x = hsync_period - p->h_front_porch - 1;
+	hsync_end_x = regs->hsync_period - p->h_front_porch - 1;
 
 	if (p->width != p->xres) { /* border fill added */
 		active_h_start = hsync_start_x;
-		active_h_end = active_h_start + p->xres - 1;
+		regs->active_h_end = active_h_start + p->xres - 1;
 	} else {
 		active_h_start = 0;
-		active_h_end = 0;
+		regs->active_h_end = 0;
 	}
 
 	if (p->height != p->yres) { /* border fill added */
-		active_v_start = display_v_start;
-		active_v_end = active_v_start + (p->yres * hsync_period) - 1;
-	} else {
-		active_v_start = 0;
-		active_v_end = 0;
+		regs->active_v_start = regs->display_v_start;
+		regs->active_v_end = regs->active_v_start +
+			(p->yres * regs->hsync_period) - 1;
 	}
 
-	if (active_h_end) {
-		active_hctl = (active_h_end << 16) | active_h_start;
-		intf_cfg |= INTF_CFG_ACTIVE_H_EN;
-	} else {
-		active_hctl = 0;
-	}
+	if (regs->active_h_end)
+		regs->active_hctl = (regs->active_h_end << 16) | active_h_start;
 
-	if (active_v_end)
-		intf_cfg |= INTF_CFG_ACTIVE_V_EN;
-
-	hsync_ctl = (hsync_period << 16) | p->hsync_pulse_width;
-	display_hctl = (hsync_end_x << 16) | hsync_start_x;
-
-	if (p->wide_bus_en)
-		intf_cfg2 |= INTF_CFG2_DATABUS_WIDEN;
+	regs->hsync_ctl = (regs->hsync_period << 16) | p->hsync_pulse_width;
+	regs->display_hctl = (hsync_end_x << 16) | hsync_start_x;
 
 	data_width = p->width;
 
@@ -197,31 +187,82 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 		data_width = p->width >> 1;
 	}
 
+	hsync_data_start_x = hsync_start_x;
+	hsync_data_end_x = hsync_start_x + data_width - 1;
+
+	regs->display_data_hctl = (hsync_data_end_x << 16) | hsync_data_start_x;
+
+	if (dp_intf) {
+		/* DP timing adjustment */
+		regs->display_v_start += p->hsync_pulse_width + p->h_back_porch;
+		regs->display_v_end -= p->h_front_porch;
+
+		active_h_start = hsync_start_x;
+		regs->active_h_end = active_h_start + p->xres - 1;
+		regs->active_v_start = regs->display_v_start;
+		regs->active_v_end = regs->active_v_start +
+			(p->yres * regs->hsync_period) - 1;
+
+		regs->active_hctl = (regs->active_h_end << 16) | active_h_start;
+		regs->display_hctl = regs->active_hctl;
+	}
+}
+
+static void dpu_hw_intf_write_timing_regs(struct dpu_hw_intf *intf,
+					  const struct dpu_hw_intf_timing_params *p,
+					  const struct dpu_hw_intf_timing_regs *regs)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	DPU_REG_WRITE(c, INTF_HSYNC_CTL, regs->hsync_ctl);
+	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, regs->vsync_period * regs->hsync_period);
+	DPU_REG_WRITE(c, INTF_VSYNC_PULSE_WIDTH_F0,
+		      p->vsync_pulse_width * regs->hsync_period);
+	DPU_REG_WRITE(c, INTF_DISPLAY_HCTL, regs->display_hctl);
+	DPU_REG_WRITE(c, INTF_DISPLAY_V_START_F0, regs->display_v_start);
+	DPU_REG_WRITE(c, INTF_DISPLAY_V_END_F0, regs->display_v_end);
+	DPU_REG_WRITE(c, INTF_ACTIVE_HCTL, regs->active_hctl);
+	DPU_REG_WRITE(c, INTF_ACTIVE_V_START_F0, regs->active_v_start);
+	DPU_REG_WRITE(c, INTF_ACTIVE_V_END_F0, regs->active_v_end);
+	DPU_REG_WRITE(c, INTF_HSYNC_SKEW, p->hsync_skew);
+	if (intf->mdss_ver->core_major_ver >= 5) {
+		DPU_REG_WRITE(c, INTF_DISPLAY_DATA_HCTL, regs->display_data_hctl);
+		DPU_REG_WRITE(c, INTF_ACTIVE_DATA_HCTL, regs->active_data_hctl);
+	}
+}
+
+static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
+					    const struct dpu_hw_intf_timing_params *p,
+					    const struct msm_format *fmt)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	struct dpu_hw_intf_timing_regs regs;
+	u32 polarity_ctl, den_polarity;
+	u32 panel_format;
+	u32 intf_cfg, intf_cfg2 = 0;
+	bool dp_intf = intf->cap->type == INTF_DP;
+
+	/* read interface_cfg */
+	intf_cfg = DPU_REG_READ(c, INTF_CONFIG);
+
+	dpu_hw_intf_calc_timing_regs(intf, p, &regs);
+
+	if (regs.active_h_end)
+		intf_cfg |= INTF_CFG_ACTIVE_H_EN;
+
+	if (regs.active_v_end)
+		intf_cfg |= INTF_CFG_ACTIVE_V_EN;
+
+	if (dp_intf)
+		intf_cfg |= INTF_CFG_ACTIVE_H_EN | INTF_CFG_ACTIVE_V_EN;
+
+	if (p->wide_bus_en)
+		intf_cfg2 |= INTF_CFG2_DATABUS_WIDEN;
+
 	/* TODO: handle DSC+DP case, we only handle DSC+DSI case so far */
 	if (p->compression_en && !dp_intf &&
 	    intf->mdss_ver->core_major_ver >= 7)
 		intf_cfg2 |= INTF_CFG2_DCE_DATA_COMPRESS;
-
-	hsync_data_start_x = hsync_start_x;
-	hsync_data_end_x =  hsync_start_x + data_width - 1;
-
-	display_data_hctl = (hsync_data_end_x << 16) | hsync_data_start_x;
-
-	if (dp_intf) {
-		/* DP timing adjustment */
-		display_v_start += p->hsync_pulse_width + p->h_back_porch;
-		display_v_end   -= p->h_front_porch;
-
-		active_h_start = hsync_start_x;
-		active_h_end = active_h_start + p->xres - 1;
-		active_v_start = display_v_start;
-		active_v_end = active_v_start + (p->yres * hsync_period) - 1;
-
-		active_hctl = (active_h_end << 16) | active_h_start;
-		display_hctl = active_hctl;
-
-		intf_cfg |= INTF_CFG_ACTIVE_H_EN | INTF_CFG_ACTIVE_V_EN;
-	}
 
 	den_polarity = 0;
 	polarity_ctl = (den_polarity << 2) | /*  DEN Polarity  */
@@ -240,19 +281,8 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 				(BPC8 << 4) |
 				(0x21 << 8));
 
-	DPU_REG_WRITE(c, INTF_HSYNC_CTL, hsync_ctl);
-	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, vsync_period * hsync_period);
-	DPU_REG_WRITE(c, INTF_VSYNC_PULSE_WIDTH_F0,
-			p->vsync_pulse_width * hsync_period);
-	DPU_REG_WRITE(c, INTF_DISPLAY_HCTL, display_hctl);
-	DPU_REG_WRITE(c, INTF_DISPLAY_V_START_F0, display_v_start);
-	DPU_REG_WRITE(c, INTF_DISPLAY_V_END_F0, display_v_end);
-	DPU_REG_WRITE(c, INTF_ACTIVE_HCTL,  active_hctl);
-	DPU_REG_WRITE(c, INTF_ACTIVE_V_START_F0, active_v_start);
-	DPU_REG_WRITE(c, INTF_ACTIVE_V_END_F0, active_v_end);
 	DPU_REG_WRITE(c, INTF_BORDER_COLOR, p->border_clr);
 	DPU_REG_WRITE(c, INTF_UNDERFLOW_COLOR, p->underflow_clr);
-	DPU_REG_WRITE(c, INTF_HSYNC_SKEW, p->hsync_skew);
 	DPU_REG_WRITE(c, INTF_POLARITY_CTL, polarity_ctl);
 	DPU_REG_WRITE(c, INTF_FRAME_LINE_COUNT_EN, 0x3);
 	DPU_REG_WRITE(c, INTF_CONFIG, intf_cfg);
@@ -267,9 +297,21 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 			intf_cfg2 |= INTF_CFG2_DATA_HCTL_EN;
 
 		DPU_REG_WRITE(c, INTF_CONFIG2, intf_cfg2);
-		DPU_REG_WRITE(c, INTF_DISPLAY_DATA_HCTL, display_data_hctl);
-		DPU_REG_WRITE(c, INTF_ACTIVE_DATA_HCTL, active_data_hctl);
 	}
+	dpu_hw_intf_write_timing_regs(intf, p, &regs);
+}
+
+static void dpu_hw_intf_update_timing(struct dpu_hw_intf *intf,
+				      const struct dpu_hw_intf_timing_params *p)
+{
+	struct dpu_hw_intf_timing_regs regs;
+
+	if (WARN_ON_ONCE(intf->cap->type != INTF_DSI ||
+			 p->width != p->xres || p->height != p->yres))
+		return;
+
+	dpu_hw_intf_calc_timing_regs(intf, p, &regs);
+	dpu_hw_intf_write_timing_regs(intf, p, &regs);
 }
 
 static void dpu_hw_intf_enable_timing_engine(
@@ -647,10 +689,11 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	if (mdss_rev->core_major_ver >= 5)
 		c->ops.bind_pingpong_blk = dpu_hw_intf_bind_pingpong_blk;
 
-	/* INTF TE is only for DSI interfaces */
+	/* INTF TE and double-buffered timing updates are only for DSI interfaces */
 	if (mdss_rev->core_major_ver >= 5 && cfg->type == INTF_DSI) {
 		WARN_ON(!cfg->intr_tear_rd_ptr);
 
+		c->ops.update_timing = dpu_hw_intf_update_timing;
 		c->ops.enable_tearcheck = dpu_hw_intf_enable_te;
 		c->ops.disable_tearcheck = dpu_hw_intf_disable_te;
 		c->ops.connect_external_te = dpu_hw_intf_connect_external_te;

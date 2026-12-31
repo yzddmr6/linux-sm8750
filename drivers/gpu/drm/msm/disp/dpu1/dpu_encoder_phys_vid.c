@@ -41,6 +41,18 @@ static bool dpu_encoder_phys_vid_is_master(
 	return ret;
 }
 
+static bool
+dpu_encoder_phys_vid_mode_valid_timing(const struct drm_display_mode *mode)
+{
+	return mode->hdisplay > 0 && mode->vdisplay > 0 &&
+	       mode->htotal >= mode->hsync_end &&
+	       mode->hsync_start >= mode->hdisplay &&
+	       mode->vtotal >= mode->vsync_end &&
+	       mode->vsync_start >= mode->vdisplay &&
+	       mode->hsync_end >= mode->hsync_start &&
+	       mode->vsync_end >= mode->vsync_start;
+}
+
 static void drm_mode_to_intf_timing_params(
 		const struct dpu_encoder_phys *phys_enc,
 		const struct drm_display_mode *mode,
@@ -48,12 +60,7 @@ static void drm_mode_to_intf_timing_params(
 {
 	memset(timing, 0, sizeof(*timing));
 
-	if ((mode->htotal < mode->hsync_end)
-			|| (mode->hsync_start < mode->hdisplay)
-			|| (mode->vtotal < mode->vsync_end)
-			|| (mode->vsync_start < mode->vdisplay)
-			|| (mode->hsync_end < mode->hsync_start)
-			|| (mode->vsync_end < mode->vsync_start)) {
+	if (!dpu_encoder_phys_vid_mode_valid_timing(mode)) {
 		DPU_ERROR(
 		    "invalid params - hstart:%d,hend:%d,htot:%d,hdisplay:%d\n",
 				mode->hsync_start, mode->hsync_end,
@@ -254,6 +261,26 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
+static void dpu_encoder_phys_vid_adjust_mode(struct dpu_encoder_phys *phys_enc,
+					     struct drm_display_mode *mode,
+					     u32 fmt_fourcc)
+{
+	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+		mode->hdisplay >>= 1;
+		mode->htotal >>= 1;
+		mode->hsync_start >>= 1;
+		mode->hsync_end >>= 1;
+		mode->hskew >>= 1;
+
+		DPU_DEBUG_VIDENC(phys_enc,
+				 "split_role %d, halve horizontal %d %d %d %d %d\n",
+				 phys_enc->split_role,
+				 mode->hdisplay, mode->htotal,
+				 mode->hsync_start, mode->hsync_end,
+				 mode->hskew);
+	}
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -280,21 +307,7 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	drm_mode_debug_printmodeline(&mode);
 
 	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
-
-	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
-		mode.hdisplay >>= 1;
-		mode.htotal >>= 1;
-		mode.hsync_start >>= 1;
-		mode.hsync_end >>= 1;
-		mode.hskew >>= 1;
-
-		DPU_DEBUG_VIDENC(phys_enc,
-			"split_role %d, halve horizontal %d %d %d %d %d\n",
-			phys_enc->split_role,
-			mode.hdisplay, mode.htotal,
-			mode.hsync_start, mode.hsync_end,
-			mode.hskew);
-	}
+	dpu_encoder_phys_vid_adjust_mode(phys_enc, &mode, fmt_fourcc);
 
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 
@@ -752,6 +765,89 @@ static int dpu_encoder_phys_vid_get_frame_count(
 	return s.frame_count;
 }
 
+static bool
+dpu_encoder_phys_vid_supports_seamless_mode_switch(struct dpu_encoder_phys *phys_enc,
+						   const struct drm_display_mode *adj_mode)
+{
+	struct drm_display_mode mode;
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	u32 fmt_fourcc;
+
+	if (!phys_enc || !adj_mode)
+		return false;
+
+	if (phys_enc->intf_mode != INTF_MODE_VIDEO ||
+	    phys_enc->enable_state != DPU_ENC_ENABLED)
+		return false;
+
+	if (!phys_enc->hw_intf || !phys_enc->hw_intf->cap ||
+	    phys_enc->hw_intf->cap->type != INTF_DSI ||
+	    !phys_enc->hw_intf->ops.update_timing ||
+	    !phys_enc->hw_intf->ops.setup_prg_fetch)
+		return false;
+
+	if (!phys_enc->hw_ctl || !phys_enc->hw_ctl->ops.update_pending_flush_intf)
+		return false;
+
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+	if (fmt_fourcc == DRM_FORMAT_YUV420)
+		return false;
+
+	if (phys_enc->split_role != ENC_ROLE_SOLO &&
+	    ((adj_mode->hdisplay | adj_mode->htotal |
+	      adj_mode->hsync_start | adj_mode->hsync_end |
+	      adj_mode->hskew) & 1))
+		return false;
+
+	if (dpu_encoder_is_dsc_enabled(phys_enc->parent) &&
+	    !dpu_encoder_get_dsc_config(phys_enc->parent))
+		return false;
+
+	drm_mode_init(&mode, adj_mode);
+	dpu_encoder_phys_vid_adjust_mode(phys_enc, &mode, fmt_fourcc);
+	if (!dpu_encoder_phys_vid_mode_valid_timing(&mode))
+		return false;
+
+	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	if (timing_params.width != timing_params.xres ||
+	    timing_params.height != timing_params.yres)
+		return false;
+
+	return true;
+}
+
+static void
+dpu_encoder_phys_vid_seamless_mode_update(struct dpu_encoder_phys *phys_enc,
+					  const struct drm_display_mode *adj_mode)
+{
+	struct drm_display_mode mode;
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	u32 fmt_fourcc;
+	unsigned long lock_flags;
+
+	if (WARN_ON_ONCE(!phys_enc->hw_intf || !phys_enc->hw_intf->ops.update_timing ||
+			 !ctl || !ctl->ops.update_pending_flush_intf))
+		return;
+
+	drm_mode_init(&mode, adj_mode);
+
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+	dpu_encoder_phys_vid_adjust_mode(phys_enc, &mode, fmt_fourcc);
+	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	drm_mode_copy(&phys_enc->cached_mode, adj_mode);
+	phys_enc->hw_intf->ops.update_timing(phys_enc->hw_intf, &timing_params);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	programmable_fetch_config(phys_enc, &timing_params);
+
+	if (!(dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
+	      !dpu_encoder_phys_vid_is_master(phys_enc)))
+		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
@@ -768,6 +864,8 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
+	ops->supports_seamless_mode_switch = dpu_encoder_phys_vid_supports_seamless_mode_switch;
+	ops->seamless_mode_update = dpu_encoder_phys_vid_seamless_mode_update;
 }
 
 /**

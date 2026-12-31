@@ -425,6 +425,58 @@ struct drm_bridge_funcs {
 	struct drm_bridge_state *(*atomic_create_state)(struct drm_bridge *bridge);
 
 	/**
+	 * @seamless_mode_update:
+	 *
+	 * Program double-buffered timing registers for a seamless mode switch
+	 * to @adjusted_mode and arm the hardware latch before the CRTC flushes
+	 * the commit.
+	 *
+	 * Called in sleepable process context from
+	 * drm_bridge_chain_seamless_mode_update() for bridges in an encoder
+	 * chain where every bridge approved the seamless switch in
+	 * &drm_bridge_funcs.atomic_check().
+	 *
+	 * This callback is optional.
+	 *
+	 * RETURNS:
+	 * 0 on success, or a negative error code on failure. If a bridge
+	 * returns an error, drm_bridge_chain_seamless_mode_update() rolls back
+	 * all preceding bridges that already succeeded in this call in reverse
+	 * order by invoking @seamless_mode_rollback() when implemented.
+	 */
+	int (*seamless_mode_update)(struct drm_bridge *bridge,
+				    const struct drm_display_mode *adjusted_mode);
+
+	/**
+	 * @seamless_mode_commit_done:
+	 *
+	 * Clean up or disarm double-buffered seamless timing state after the
+	 * hardware commit has latched.
+	 *
+	 * Called in sleepable process context from
+	 * drm_bridge_chain_seamless_mode_commit_done().
+	 *
+	 * This callback is optional.
+	 */
+	void (*seamless_mode_commit_done)(struct drm_bridge *bridge);
+
+	/**
+	 * @seamless_mode_rollback:
+	 *
+	 * Restore previous timing registers and cached mode state and disarm
+	 * double-buffered seamless timing state if a seamless commit fails
+	 * before latching.
+	 *
+	 * Called in sleepable process context from
+	 * drm_bridge_chain_seamless_mode_rollback() or on mid-chain error
+	 * rollback in drm_bridge_chain_seamless_mode_update().
+	 *
+	 * This callback is optional and is only invoked for bridges that also
+	 * implement @seamless_mode_update().
+	 */
+	void (*seamless_mode_rollback)(struct drm_bridge *bridge);
+
+	/**
 	 * @detect:
 	 *
 	 * Check if anything is attached to the bridge output.
@@ -1499,6 +1551,12 @@ void drm_atomic_bridge_chain_pre_enable(struct drm_bridge *bridge,
 					struct drm_atomic_commit *state);
 void drm_atomic_bridge_chain_enable(struct drm_bridge *bridge,
 				    struct drm_atomic_commit *state);
+bool drm_atomic_bridge_chain_supports_seamless_mode_switch(struct drm_bridge *bridge,
+							   struct drm_atomic_commit *state);
+int drm_bridge_chain_seamless_mode_update(struct drm_bridge *bridge,
+					  const struct drm_display_mode *adjusted_mode);
+void drm_bridge_chain_seamless_mode_commit_done(struct drm_bridge *bridge);
+void drm_bridge_chain_seamless_mode_rollback(struct drm_bridge *bridge);
 
 u32 *
 drm_atomic_helper_bridge_propagate_bus_fmt(struct drm_bridge *bridge,

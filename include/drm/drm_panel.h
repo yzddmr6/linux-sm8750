@@ -38,6 +38,7 @@ struct device_node;
 struct drm_bridge;
 struct drm_connector;
 struct drm_device;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
@@ -141,6 +142,29 @@ struct drm_panel_funcs {
 	 */
 	int (*get_timings)(struct drm_panel *panel, unsigned int num_timings,
 			   struct display_timing *timings);
+
+	/**
+	 * @can_seamless_mode_switch:
+	 *
+	 * Check whether the panel can seamlessly switch from @old_mode to
+	 * @new_mode without disabling or unpreparing the panel (i.e. without
+	 * going through .disable()/.unprepare()/.prepare()/.enable()).
+	 *
+	 * Panel drivers implementing this callback are responsible for
+	 * validating all timing constraints (such as matching pixel clock,
+	 * active dimensions, sync polarities, and permitted porch changes)
+	 * required by the panel hardware.
+	 *
+	 * This function is optional. If not implemented, seamless mode
+	 * switching is not permitted for the panel.
+	 *
+	 * Returns:
+	 * true if the panel supports switching seamlessly from @old_mode to
+	 * @new_mode, false otherwise.
+	 */
+	bool (*can_seamless_mode_switch)(struct drm_panel *panel,
+					 const struct drm_display_mode *old_mode,
+					 const struct drm_display_mode *new_mode);
 
 	/**
 	 * @debugfs_init:
@@ -343,6 +367,9 @@ void drm_panel_enable(struct drm_panel *panel);
 void drm_panel_disable(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
+bool drm_panel_can_seamless_mode_switch(struct drm_panel *panel,
+					const struct drm_display_mode *old_mode,
+					const struct drm_display_mode *new_mode);
 
 #if defined(CONFIG_OF) && IS_ENABLED(CONFIG_DRM_PANEL)
 struct drm_panel *of_drm_find_panel(const struct device_node *np);

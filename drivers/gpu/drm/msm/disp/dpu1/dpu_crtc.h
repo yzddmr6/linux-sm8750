@@ -152,6 +152,8 @@ struct dpu_crtc_frame_event {
  * @phandle: Pointer to power handler
  * @cur_perf      : current performance committed to clock/bandwidth driver
  * @crc_source    : CRC source
+ * @seamless_armed_mask : bitmask of encoders armed for seamless timing latch,
+ *                        serialized under kms->commit_lock
  */
 struct dpu_crtc {
 	struct drm_crtc base;
@@ -183,6 +185,7 @@ struct dpu_crtc {
 	struct dpu_core_perf_params cur_perf;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+	u32 seamless_armed_mask;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -204,6 +207,7 @@ struct dpu_crtc {
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
+ * @seamless_mode_switch: true if this commit performs a seamless timing update
  */
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
@@ -225,6 +229,7 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+	bool seamless_mode_switch;
 };
 
 #define to_dpu_crtc_state(x) \

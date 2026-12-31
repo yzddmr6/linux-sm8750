@@ -1468,6 +1468,192 @@ int drm_atomic_bridge_chain_check(struct drm_bridge *bridge,
 EXPORT_SYMBOL(drm_atomic_bridge_chain_check);
 
 /**
+ * drm_atomic_bridge_chain_supports_seamless_mode_switch() - Check whether the
+ * entire bridge chain approves a seamless mode switch
+ * @bridge: bridge control structure closest to the encoder
+ * @state: atomic commit state being checked
+ *
+ * Iterates over all bridges in the encoder chain starting from @bridge and
+ * verifies that every bridge has a new &drm_bridge_state in @state with
+ * &drm_bridge_state.seamless_mode_switch set to true. If any bridge in the
+ * chain lacks atomic state or did not opt in during
+ * &drm_bridge_funcs.atomic_check(), the entire chain is considered ineligible
+ * for a seamless mode switch and the caller must fall back to a full modeset.
+ *
+ * Must be called from sleepable process context because it acquires
+ * &drm_encoder.bridge_chain_mutex.
+ *
+ * RETURNS:
+ * true if every bridge in the chain approved a seamless mode switch in @state,
+ * false otherwise.
+ */
+bool drm_atomic_bridge_chain_supports_seamless_mode_switch(struct drm_bridge *bridge,
+							   struct drm_atomic_commit *state)
+{
+	struct drm_encoder *encoder;
+	struct drm_bridge *iter;
+
+	if (!bridge || !bridge->encoder || !state)
+		return false;
+
+	encoder = bridge->encoder;
+	scoped_guard(mutex, &encoder->bridge_chain_mutex) {
+		iter = bridge;
+		list_for_each_entry_from(iter, &encoder->bridge_chain, chain_node) {
+			struct drm_bridge_state *bridge_state;
+
+			bridge_state = drm_atomic_get_new_bridge_state(state, iter);
+			if (!bridge_state || !bridge_state->seamless_mode_switch)
+				return false;
+		}
+	}
+
+	return true;
+}
+EXPORT_SYMBOL(drm_atomic_bridge_chain_supports_seamless_mode_switch);
+
+static void
+drm_bridge_chain_rollback_from(struct drm_bridge *first_bridge,
+			       struct drm_bridge *start_bridge)
+{
+	struct drm_encoder *encoder = first_bridge->encoder;
+	struct drm_bridge *iter = start_bridge;
+
+	list_for_each_entry_from_reverse(iter, &encoder->bridge_chain,
+					 chain_node) {
+		if (iter->funcs->seamless_mode_update &&
+		    iter->funcs->seamless_mode_rollback)
+			iter->funcs->seamless_mode_rollback(iter);
+
+		if (iter == first_bridge)
+			break;
+	}
+}
+
+/**
+ * drm_bridge_chain_seamless_mode_update() - Arm a seamless timing update on
+ * all bridges in the encoder chain
+ * @bridge: bridge control structure closest to the encoder
+ * @adjusted_mode: new adjusted display mode to program into shadow registers
+ *
+ * Calls &drm_bridge_funcs.seamless_mode_update() for all bridges in the
+ * encoder chain, starting from @bridge to the last bridge, prior to the CRTC
+ * triggering its hardware commit flush.
+ *
+ * If any bridge returns a negative error code, iteration stops immediately,
+ * &drm_bridge_funcs.seamless_mode_rollback() is called in reverse order on all
+ * earlier bridges in the chain whose @seamless_mode_update() already succeeded
+ * (and which implement @seamless_mode_rollback()) so they can restore previous
+ * timings and disarm staged double-buffer state, and the error code is returned
+ * to the caller.
+ *
+ * Must be called from sleepable process context because it acquires
+ * &drm_encoder.bridge_chain_mutex.
+ *
+ * RETURNS:
+ * 0 on success, or a negative error code on failure.
+ */
+int drm_bridge_chain_seamless_mode_update(struct drm_bridge *bridge,
+					  const struct drm_display_mode *adjusted_mode)
+{
+	struct drm_encoder *encoder;
+	struct drm_bridge *iter;
+	int ret;
+
+	if (!bridge || !bridge->encoder || !adjusted_mode)
+		return -EINVAL;
+
+	encoder = bridge->encoder;
+	scoped_guard(mutex, &encoder->bridge_chain_mutex) {
+		iter = bridge;
+		list_for_each_entry_from(iter, &encoder->bridge_chain, chain_node) {
+			if (!iter->funcs->seamless_mode_update)
+				continue;
+
+			ret = iter->funcs->seamless_mode_update(iter, adjusted_mode);
+			if (ret) {
+				if (iter != bridge) {
+					struct drm_bridge *prev = list_prev_entry(iter, chain_node);
+
+					drm_bridge_chain_rollback_from(bridge, prev);
+				}
+				return ret;
+			}
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(drm_bridge_chain_seamless_mode_update);
+
+/**
+ * drm_bridge_chain_seamless_mode_commit_done() - Complete a seamless timing
+ * update on all bridges in the encoder chain
+ * @bridge: bridge control structure closest to the encoder
+ *
+ * Calls &drm_bridge_funcs.seamless_mode_commit_done() for all bridges in the
+ * encoder chain, starting from the last bridge back to @bridge, after the CRTC
+ * hardware commit flush has latched.
+ *
+ * Must be called from sleepable process context because it acquires
+ * &drm_encoder.bridge_chain_mutex.
+ */
+void drm_bridge_chain_seamless_mode_commit_done(struct drm_bridge *bridge)
+{
+	struct drm_encoder *encoder;
+	struct drm_bridge *iter;
+
+	if (!bridge || !bridge->encoder)
+		return;
+
+	encoder = bridge->encoder;
+	scoped_guard(mutex, &encoder->bridge_chain_mutex) {
+		list_for_each_entry_reverse(iter, &encoder->bridge_chain, chain_node) {
+			if (iter->funcs->seamless_mode_commit_done)
+				iter->funcs->seamless_mode_commit_done(iter);
+
+			if (iter == bridge)
+				break;
+		}
+	}
+}
+EXPORT_SYMBOL(drm_bridge_chain_seamless_mode_commit_done);
+
+/**
+ * drm_bridge_chain_seamless_mode_rollback() - Roll back a staged seamless
+ * timing update on all bridges in the encoder chain
+ * @bridge: bridge control structure closest to the encoder
+ *
+ * Calls &drm_bridge_funcs.seamless_mode_rollback() for all bridges in the
+ * encoder chain that implement both &drm_bridge_funcs.seamless_mode_update()
+ * and &drm_bridge_funcs.seamless_mode_rollback(), starting from the last bridge
+ * back to @bridge, when an encoder or CRTC commit aborts after bridges were
+ * armed by drm_bridge_chain_seamless_mode_update().
+ *
+ * Must be called from sleepable process context because it acquires
+ * &drm_encoder.bridge_chain_mutex.
+ */
+void drm_bridge_chain_seamless_mode_rollback(struct drm_bridge *bridge)
+{
+	struct drm_encoder *encoder;
+
+	if (!bridge || !bridge->encoder)
+		return;
+
+	encoder = bridge->encoder;
+	scoped_guard(mutex, &encoder->bridge_chain_mutex) {
+		if (!list_empty(&encoder->bridge_chain)) {
+			struct drm_bridge *last = list_last_entry(&encoder->bridge_chain,
+								  struct drm_bridge,
+								  chain_node);
+
+			drm_bridge_chain_rollback_from(bridge, last);
+		}
+	}
+}
+EXPORT_SYMBOL(drm_bridge_chain_seamless_mode_rollback);
+
+/**
  * drm_bridge_detect - check if anything is attached to the bridge output
  * @bridge: bridge control structure
  * @connector: attached connector

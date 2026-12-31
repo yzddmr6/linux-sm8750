@@ -1395,6 +1395,20 @@ struct drm_bridge_state {
 	 * @output_bus_cfg: output bus configuration
 	 */
 	struct drm_bus_cfg output_bus_cfg;
+
+	/**
+	 * @seamless_mode_switch:
+	 *
+	 * Per-commit flag set by &drm_bridge_funcs.atomic_check() to indicate
+	 * that this bridge approves switching to the new mode seamlessly
+	 * without disabling or re-enabling the display pipeline.
+	 *
+	 * Reset to false whenever the bridge state is duplicated in
+	 * __drm_atomic_helper_bridge_duplicate_state(). A seamless mode switch
+	 * is only permitted when every bridge in the encoder's bridge chain
+	 * explicitly opts in by setting this flag to true.
+	 */
+	bool seamless_mode_switch;
 };
 
 #define drm_priv_to_bridge_state(priv)		\
@@ -1409,5 +1423,29 @@ drm_atomic_get_old_bridge_state(const struct drm_atomic_commit *state,
 struct drm_bridge_state *
 drm_atomic_get_new_bridge_state(const struct drm_atomic_commit *state,
 				struct drm_bridge *bridge);
+
+/**
+ * drm_atomic_crtc_is_seamless_mode_switch_candidate - check common CRTC state
+ * invariants for a seamless mode switch
+ * @old_crtc_state: previous CRTC state
+ * @new_crtc_state: incoming CRTC state
+ *
+ * Returns: true when the commit keeps the CRTC continuously active across a
+ * mode change without active/connector/self-refresh transitions.
+ */
+static inline bool
+drm_atomic_crtc_is_seamless_mode_switch_candidate(const struct drm_crtc_state *old_crtc_state,
+						  const struct drm_crtc_state *new_crtc_state)
+{
+	if (!old_crtc_state || !new_crtc_state)
+		return false;
+
+	return old_crtc_state->active && new_crtc_state->active &&
+	       new_crtc_state->mode_changed &&
+	       !new_crtc_state->active_changed &&
+	       !new_crtc_state->connectors_changed &&
+	       !old_crtc_state->self_refresh_active &&
+	       !new_crtc_state->self_refresh_active;
+}
 
 #endif /* DRM_ATOMIC_H_ */

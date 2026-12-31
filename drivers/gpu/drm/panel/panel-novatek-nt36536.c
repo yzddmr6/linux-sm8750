@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/device-id/of.h>
+#include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -624,9 +625,36 @@ static int csot_xn242_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * The OPD2413 stock dtbo_a (qcom,mdss_dsi_panel_XN242_P_D_A0024_vid) drives
+ * all refresh-rate modes from a single fixed DSI link bit clock
+ * (qcom,mdss-dsi-panel-clockrate = <1362553947> Hz, 4-lane RGB888 dual-DSI).
+ * With 4 lanes at 24 bpp, per-link compressed pclk is bit_clk * 4 / 24 =
+ * bit_clk / 6, so dual-link total compressed pclk is bit_clk / 3, and 3:1
+ * DSC 1.2 (24 -> 8 bpp) gives 566 compressed active pclk cycles per link
+ * matching dsi_adjust_pclk_for_compression() in drivers/gpu/drm/msm/dsi/dsi_host.c.
+ *
+ * Derive each mode's uncompressed drm_display_mode.clock (kHz) as
+ * round(bit_clk * h_uncomp_link / (3000 * h_dsc_link)) =
+ * ((bit_clk * h_uncomp_link) / (1500 * h_dsc_link) + 1) / 2 so each macro
+ * argument is evaluated once and all table modes converge on the same live
+ * link clock for seamless porch-only switching without a PLL reset.
+ */
+#define CSOT_XN242_LINK_BIT_CLK_HZ	1362553947ULL
+#define CSOT_XN242_LINK_HACT_UNCOMP	1696ULL
+#define CSOT_XN242_DSC_BPP		8ULL
+#define CSOT_XN242_UNCOMP_BPP		24ULL
+#define CSOT_XN242_LINK_HACT_DSC \
+	DIV_ROUND_UP(CSOT_XN242_LINK_HACT_UNCOMP * CSOT_XN242_DSC_BPP, \
+		     CSOT_XN242_UNCOMP_BPP)
+#define CSOT_XN242_MODE_CLOCK_KHZ(h_uncomp_link, h_dsc_link) \
+	((int)((CSOT_XN242_LINK_BIT_CLK_HZ * (h_uncomp_link) / \
+		(1500ULL * (h_dsc_link)) + 1ULL) / 2ULL))
+
 static const struct drm_display_mode csot_xn242_modes[] = {
 	{
-		.clock = (1696 + 50 + 32 + 64) * 2 * (2400 + 26 + 2 + 230) * 120 / 1000,
+		.clock = CSOT_XN242_MODE_CLOCK_KHZ(CSOT_XN242_LINK_HACT_UNCOMP + 50 + 32 + 64,
+					   CSOT_XN242_LINK_HACT_DSC + 50 + 32 + 64),
 		.hdisplay = 1696 * 2,
 		.hsync_start = (1696 + 50) * 2,
 		.hsync_end = (1696 + 50 + 32) * 2,
@@ -638,7 +666,8 @@ static const struct drm_display_mode csot_xn242_modes[] = {
 		.type = DRM_MODE_TYPE_DRIVER,
 	},
 	{
-		.clock = (1696 + 210 + 80 + 160) * 2 * (2400 + 26 + 2 + 52) * 90 / 1000,
+		.clock = CSOT_XN242_MODE_CLOCK_KHZ(CSOT_XN242_LINK_HACT_UNCOMP + 210 + 80 + 160,
+					   CSOT_XN242_LINK_HACT_DSC + 210 + 80 + 160),
 		.hdisplay = 1696 * 2,
 		.hsync_start = (1696 + 210) * 2,
 		.hsync_end = (1696 + 210 + 80) * 2,
@@ -651,10 +680,50 @@ static const struct drm_display_mode csot_xn242_modes[] = {
 	},
 };
 
+/*
+ * Approve seamless transitions only between distinct modes listed in
+ * ctx->desc->modes[] (which share CSOT_XN242_LINK_BIT_CLK_HZ; the DSI host
+ * bridge independently verifies live link-clock equivalence).
+ */
+static bool
+csot_xn242_can_seamless_mode_switch(struct drm_panel *panel,
+				    const struct drm_display_mode *old_mode,
+				    const struct drm_display_mode *new_mode)
+{
+	struct novatek *ctx;
+	bool old_known = false;
+	bool new_known = false;
+	unsigned int i;
+
+	if (!panel || !old_mode || !new_mode)
+		return false;
+
+	ctx = to_novatek(panel);
+	if (!ctx->desc || !ctx->desc->modes || ctx->desc->num_modes < 2)
+		return false;
+
+	if (drm_mode_equal(old_mode, new_mode))
+		return false;
+
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		const struct drm_display_mode *m = &ctx->desc->modes[i];
+
+		if (drm_mode_equal(old_mode, m))
+			old_known = true;
+		if (drm_mode_equal(new_mode, m))
+			new_known = true;
+		if (old_known && new_known)
+			return true;
+	}
+
+	return false;
+}
+
 static const struct drm_panel_funcs csot_xn242_panel_funcs = {
 	.prepare = csot_xn242_prepare,
 	.unprepare = csot_xn242_unprepare,
 	.get_modes = novatek_get_modes,
+	.can_seamless_mode_switch = csot_xn242_can_seamless_mode_switch,
 };
 
 static const struct drm_dsc_config csot_xn242_dsc_cfg = {
