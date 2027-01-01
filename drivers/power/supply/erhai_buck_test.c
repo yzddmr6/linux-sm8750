@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 
 #include "erhai_buck.h"
+#include "erhai_cell_envelope.h"
 
 struct erhai_stall_sample {
 	unsigned int t;		/* seconds */
@@ -211,6 +212,66 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * From 21 to 35 C (210..349 deci-C), higher-SOC plug-ins start at the top of
+ * the ladder (svooc_little_cool_high_soc20) so live cell voltage picks the
+ * step, matching a charge from low SOC. Below 21 C and at or above 35 C the
+ * stock SOC-tiered rows stay intact.
+ */
+static void erhai_envelope_normal_temp_starts_at_top(struct kunit *test)
+{
+	static const int normal_temps[] = { 210, 250, 349 };
+	static const int high_socs[] = { 58, 60, 80, 100 };
+	static const int sample_mvs[] = { 4039, 4150, 4300, 4450 };
+	const struct erhai_charge_step *low_soc, *high_soc;
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(sample_mvs); i++) {
+		low_soc = erhai_cell_entry(35, 250, sample_mvs[i]);
+		KUNIT_ASSERT_NOT_NULL(test, low_soc);
+		for (j = 0; j < ARRAY_SIZE(high_socs); j++) {
+			unsigned int k;
+
+			for (k = 0; k < ARRAY_SIZE(normal_temps); k++) {
+				high_soc = erhai_cell_entry(high_socs[j],
+							    normal_temps[k],
+							    sample_mvs[i]);
+				KUNIT_ASSERT_NOT_NULL(test, high_soc);
+				KUNIT_EXPECT_EQ(test, high_soc->mv, low_soc->mv);
+				KUNIT_EXPECT_EQ(test, high_soc->ma, low_soc->ma);
+				KUNIT_EXPECT_EQ(test, high_soc->last, low_soc->last);
+			}
+		}
+	}
+
+	/* Top ladder steps: 4039/4150 -> 6100 mA, 4300 -> 3900 mA, 4450 -> 2900 mA. */
+	high_soc = erhai_cell_entry(58, 300, 4039);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 6100);
+	high_soc = erhai_cell_entry(60, 250, 4300);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3900);
+	high_soc = erhai_cell_entry(60, 250, 4450);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 2900);
+
+	/* Below 21 C (18 C / 20.9 C): stock svooc_little_cool_high_soc75 (3000 mA). */
+	high_soc = erhai_cell_entry(60, 180, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3000);
+	high_soc = erhai_cell_entry(60, 209, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3000);
+
+	/* At or above 35 C (35.0 C / 38 C): stock svooc_normal_high_soc75 (3500 mA). */
+	high_soc = erhai_cell_entry(60, 350, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3500);
+	high_soc = erhai_cell_entry(60, 380, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3500);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +280,7 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_envelope_normal_temp_starts_at_top),
 	{}
 };
 

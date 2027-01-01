@@ -147,14 +147,6 @@ static const struct erhai_charge_step svooc_little_cool_soc85[] = {
 	{ 4545, 1000, 1 },
 };
 
-static const struct erhai_charge_step svooc_normal_low_soc85[] = {
-	{ 4535, 2900, 0 },
-	{ 4535, 2500, 0 },
-	{ 4535, 2000, 0 },
-	{ 4535, 1500, 0 },
-	{ 4545, 1000, 1 },
-};
-
 static const struct erhai_charge_step svooc_normal_high_soc85[] = {
 	{ 4380, 3000, 0 },
 	{ 4535, 2900, 0 },
@@ -168,6 +160,14 @@ static const struct erhai_charge_step svooc_cool_soc90[] = {
 	{ 4545, 1000, 1 },
 };
 
+/*
+ * In the stock table, the 210..349 deci-C (21-35 C) higher-SOC rows are
+ * suffixes of svooc_little_cool_high_soc20, chosen once by plug-in SOC.
+ * Start every SOC in this column at the top so live cell voltage picks the
+ * step via erhai_curve_start() and the existing step-down debounce. Keep
+ * stock SOC-tiered rows below 210 deci-C (cold-region protection) and at or
+ * above 350 deci-C (thermal headroom before the 440 deci-C CV drop to 4130 mV).
+ */
 static const struct erhai_charge_curve svooc_curves[6][7] = {
 	{
 		ERHAI_CURVE(svooc_little_cold_soc20),
@@ -201,7 +201,7 @@ static const struct erhai_charge_curve svooc_curves[6][7] = {
 		ERHAI_CURVE(svooc_cool_soc75),
 		ERHAI_CURVE(svooc_cool_soc55),
 		ERHAI_CURVE(svooc_little_cool_high_soc75),
-		ERHAI_CURVE(svooc_little_cool_high_soc75),
+		ERHAI_CURVE(svooc_little_cool_high_soc20),
 		ERHAI_CURVE(svooc_normal_high_soc75),
 		ERHAI_CURVE(svooc_warm_soc75),
 	},
@@ -210,7 +210,7 @@ static const struct erhai_charge_curve svooc_curves[6][7] = {
 		ERHAI_CURVE(svooc_cool_soc75),
 		ERHAI_CURVE(svooc_little_cool_soc85),
 		ERHAI_CURVE(svooc_cool_soc55),
-		ERHAI_CURVE(svooc_normal_low_soc85),
+		ERHAI_CURVE(svooc_little_cool_high_soc20),
 		ERHAI_CURVE(svooc_normal_high_soc85),
 		ERHAI_CURVE(svooc_warm_soc75),
 	},
@@ -219,7 +219,7 @@ static const struct erhai_charge_curve svooc_curves[6][7] = {
 		ERHAI_CURVE(svooc_cool_soc90),
 		ERHAI_CURVE(svooc_cool_soc75),
 		ERHAI_CURVE(svooc_little_cool_soc85),
-		ERHAI_CURVE(svooc_little_cool_soc85),
+		ERHAI_CURVE(svooc_little_cool_high_soc20),
 		ERHAI_CURVE(svooc_cool_soc55),
 		ERHAI_CURVE(svooc_warm_soc75),
 	},
