@@ -211,6 +211,66 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * A source weaker than the load leaves the cell discharging
+ * (< -ERHAI_BUCK_STALL_MA): charging was not stopped, so never cycle the
+ * enable.  Exact +/-ERHAI_BUCK_STALL_MA boundaries stay in the deadband.
+ */
+static void erhai_stall_ignores_weak_source(struct kunit *test)
+{
+	static const int bounds[] = { -ERHAI_BUCK_STALL_MA, ERHAI_BUCK_STALL_MA };
+	struct erhai_buck b;
+	unsigned int i, t;
+
+	erhai_stall_ready(&b);
+	for (t = 0; t <= 300; t += 4)
+		KUNIT_EXPECT_FALSE(test,
+				   erhai_stall_at(&b, t, 3816, -ERHAI_BUCK_STALL_MA - 1, true));
+	KUNIT_EXPECT_EQ(test, b.rearms, 0);
+	KUNIT_EXPECT_FALSE(test, b.stall_timing);
+
+	for (i = 0; i < ARRAY_SIZE(bounds); i++) {
+		erhai_stall_ready(&b);
+		for (t = 0; t < 60; t += 4)
+			KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, t, 3816, bounds[i], true));
+		KUNIT_EXPECT_TRUE(test, erhai_stall_at(&b, 60, 3816, bounds[i], true));
+		KUNIT_EXPECT_EQ(test, b.rearms, 1);
+	}
+}
+
+/*
+ * Transient discharge during a stalled wait restarts the wait timer without
+ * clearing stall_retries, so a load oscillating across -ERHAI_BUCK_STALL_MA
+ * preserves exponential backoff once the cell returns to zero current.
+ */
+static void erhai_stall_discharge_keeps_backoff(struct kunit *test)
+{
+	struct erhai_buck b;
+	unsigned int t;
+
+	erhai_stall_ready(&b);
+	for (t = 0; t < 60; t += 4)
+		KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, t, 3816, 0, true));
+	KUNIT_EXPECT_TRUE(test, erhai_stall_at(&b, 60, 3816, 0, true));
+	KUNIT_EXPECT_EQ(test, b.rearms, 1);
+	KUNIT_EXPECT_EQ(test, b.stall_retries, 1);
+
+	/* Start the 120 s backoff wait, then interrupt it with weak-source discharge. */
+	for (t = 64; t <= 100; t += 4)
+		KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, t, 3816, 0, true));
+	KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, 104, 3816, -ERHAI_BUCK_STALL_MA - 1, true));
+	KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, 108, 3816, -ERHAI_BUCK_STALL_MA - 1, true));
+	KUNIT_EXPECT_FALSE(test, b.stall_timing);
+	KUNIT_EXPECT_EQ(test, b.stall_retries, 1);
+
+	/* Wait restarts at t = 112 s and still requires the full 120 s backoff. */
+	for (t = 112; t < 232; t += 4)
+		KUNIT_EXPECT_FALSE(test, erhai_stall_at(&b, t, 3816, 0, true));
+	KUNIT_EXPECT_TRUE(test, erhai_stall_at(&b, 232, 3816, 0, true));
+	KUNIT_EXPECT_EQ(test, b.rearms, 2);
+	KUNIT_EXPECT_EQ(test, b.stall_retries, 2);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +279,8 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_stall_ignores_weak_source),
+	KUNIT_CASE(erhai_stall_discharge_keeps_backoff),
 	{}
 };
 

@@ -268,12 +268,16 @@ limits:
  * that bound is kept below (erhai_buck_charge_time()).
  *
  * The AP decides when charging ends, so the supervisor re-applies its
- * decision once the cell has taken no current for two charging heartbeats
+ * decision once cell current stays within the zero-current deadband
+ * (|I| <= ERHAI_BUCK_STALL_MA) for two charging heartbeats
  * (chg-heartbeat-timer-ms = 30000) while it enables charging below its full
  * threshold and inside the firmware JEITA hard window (0..55 C, regions
- * 2..7).  Nothing flows into the cell then, so a cycle costs nothing when
- * the system load merely uses the whole input; repeated cycles in one stall
- * back off up to 16 minutes.
+ * 2..7).  Repeated cycles in one stall back off up to 16 minutes.  A
+ * firmware-ended charge leaves the input carrying the load and the cell
+ * near zero current; a cell supplying current (< -ERHAI_BUCK_STALL_MA) has
+ * a source weaker than the load and would not charge then anyway.  Restart
+ * the wait without clearing backoff so a load oscillating across
+ * -ERHAI_BUCK_STALL_MA cannot reset the backoff.
  */
 #define ERHAI_BUCK_STALL_MA		50
 #define ERHAI_BUCK_STALL_MS		60000
@@ -292,6 +296,10 @@ static inline bool erhai_buck_stalled(struct erhai_buck *b,
 	    s->mv >= b->cutoff_mv || s->ma > ERHAI_BUCK_STALL_MA) {
 		b->stall_timing = false;
 		b->stall_retries = 0;
+		return false;
+	}
+	if (s->ma < -ERHAI_BUCK_STALL_MA) {
+		b->stall_timing = false;
 		return false;
 	}
 	if (!b->stall_timing) {
