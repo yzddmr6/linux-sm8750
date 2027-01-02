@@ -27,10 +27,14 @@
  */
 
 #include <linux/bits.h>
+#include <linux/build_bug.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hex.h>
+#include <linux/if_ether.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
@@ -89,6 +93,7 @@
 #define POGO_KB_MAC_LEN			6
 
 #define POGO_KB_GENERAL_SLEEP		0x02
+#define POGO_KB_GENERAL_HOST_MAC	0x0d
 #define POGO_KB_PASSTHROUGH_VERSION	0x08
 
 /* Attach detection, supply off: sample period, samples to attach, to give up */
@@ -821,6 +826,33 @@ static int pogo_kb_set_awake(struct pogo_kb *kb, bool awake)
 	return 0;
 }
 
+static int pogo_kb_send_host_bt_mac(struct pogo_kb *kb,
+				    const u8 mac[POGO_KB_MAC_LEN])
+{
+	u8 data[2 + POGO_KB_MAC_LEN];
+	unsigned int i;
+	int ret;
+
+	static_assert(POGO_KB_MAC_LEN == ETH_ALEN);
+	static_assert(sizeof(data) <= POGO_KB_TX_MAX_DATA);
+
+	data[0] = POGO_KB_GENERAL_HOST_MAC;
+	data[1] = POGO_KB_MAC_LEN;
+	for (i = 0; i < POGO_KB_MAC_LEN; i++)
+		data[2 + i] = mac[POGO_KB_MAC_LEN - 1 - i];
+
+	ret = pogo_kb_xfer(kb, POGO_KB_CMD_GENERAL, data, sizeof(data), true);
+	if (ret)
+		return ret;
+
+	/* POGO_KB_GENERAL_HOST_MAC, 0x01, 0x01 for accepted */
+	if (kb->reply_len != 3 || kb->reply[0] != POGO_KB_GENERAL_HOST_MAC ||
+	    kb->reply[1] != 0x01 || kb->reply[2] != 0x01)
+		return -EPROTO;
+
+	return 0;
+}
+
 static void pogo_kb_log_version(struct pogo_kb *kb)
 {
 	static const u8 data[] = { POGO_KB_PASSTHROUGH_VERSION, 0x01, 0x01 };
@@ -1237,8 +1269,56 @@ static ssize_t ble_mac_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_ADMIN_RO(ble_mac);
 
+static ssize_t host_bt_mac_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct pogo_kb *kb = dev_get_drvdata(dev);
+	const char *p = skip_spaces(buf);
+	size_t len = count - (p - buf);
+	u8 mac[POGO_KB_MAC_LEN];
+	bool attached, sync_confirmed;
+	s8 ble_supported;
+	int ret;
+
+	while (len && (p[len - 1] == '\0' || isspace((unsigned char)p[len - 1])))
+		len--;
+
+	if (len != MAC_ADDR_STR_LEN || !mac_pton(p, mac))
+		return -EINVAL;
+
+	/* Reject BDADDR_ANY and BDADDR_NONE; allow odd-MSB BLE random static addresses */
+	if (mem_is_zero(mac, sizeof(mac)) || !memchr_inv(mac, 0xff, sizeof(mac)))
+		return -EINVAL;
+
+	ret = mutex_lock_interruptible(&kb->lock);
+	if (ret)
+		return ret;
+
+	spin_lock(&kb->rx_lock);
+	attached = kb->attached;
+	sync_confirmed = kb->sync_confirmed;
+	ble_supported = kb->ble_supported;
+	spin_unlock(&kb->rx_lock);
+
+	if (kb->state != POGO_KB_CONNECTED || !attached)
+		ret = -ENODEV;
+	else if (!sync_confirmed)
+		ret = -EAGAIN;
+	else if (ble_supported != 1)
+		ret = -EOPNOTSUPP;
+	else
+		ret = pogo_kb_send_host_bt_mac(kb, mac);
+
+	mutex_unlock(&kb->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(host_bt_mac);
+
 static struct attribute *pogo_kb_attrs[] = {
 	&dev_attr_ble_mac.attr,
+	&dev_attr_host_bt_mac.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(pogo_kb);
