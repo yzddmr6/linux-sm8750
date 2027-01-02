@@ -31,6 +31,7 @@
 #include "erhai_cell_envelope.h"
 #include "erhai_buck.h"
 #include "erhai_otg_glink.h"
+#include "erhai_pd_backoff.h"
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -601,6 +602,7 @@ struct qcom_battmgr {
 	struct class_interface partner_events;
 	bool fixed_backoff;
 	unsigned long fixed_retry;
+	struct erhai_pd_backoff pd_reset_backoff;
 	unsigned long pd_classified_at;
 	bool qc_probed;
 	unsigned long qc_probe_at;
@@ -2350,7 +2352,17 @@ read_source:
 				battmgr->buck.phase <= ERHAI_FFC_IDLE) ? POWER_SUPPLY_USB_TYPE_DCP : type));
 	}
 	if (detached || !online) {
+		unsigned int reset_backoff_ms;
 		bool keep_tail;
+
+		reset_backoff_ms = erhai_pd_backoff_on_drop(&battmgr->pd_reset_backoff,
+							    battmgr->pd_state == PD_WAIT &&
+							    !battmgr->qc_contract,
+							    ktime_get_boottime());
+		if (reset_backoff_ms)
+			dev_info(battmgr->dev,
+				 "PD: source dropped during 9 V request, backing off for %u ms\n",
+				 reset_backoff_ms);
 
 		qcom_battmgr_buck_invalidate(battmgr);
 		ret = qcom_battmgr_pps_stop(battmgr, false, "detach-or-offline");
@@ -2413,6 +2425,7 @@ read_source:
 			return left;
 		}
 	}
+	erhai_pd_backoff_on_online(&battmgr->pd_reset_backoff, ktime_get_boottime());
 
 	if (inhibit_applied && READ_ONCE(battmgr->inhibit_charge))
 		return CHARGE_CTRL_POLL_MS;
@@ -2617,6 +2630,20 @@ fixed_contract:
 		battmgr->pps_input_used = false;
 	}
 
+	if (!READ_ONCE(battmgr->otg_request) &&
+	    battmgr->pd_reset_backoff.active) {
+		unsigned int wait_ms = erhai_pd_backoff_wait_ms(&battmgr->pd_reset_backoff,
+								ktime_get_boottime(),
+								CHARGE_CTRL_POLL_MS);
+
+		if (wait_ms) {
+			qcom_battmgr_pd_log(battmgr, type);
+			return wait_ms;
+		}
+		/* Ensure PD_IDLE re-reads source caps when back-off expires. */
+		set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
+	}
+
 	/* Charge-only PD sources may also implement HVDCP. Try their
 	 * fixed PDO first; after a refusal or an absent 9 V PDO let QC
 	 * negotiate, and revisit the fixed PDO after its normal timeout.
@@ -2801,8 +2828,10 @@ fixed_contract:
 		}
 		if (battmgr->pd_state == PD_WAIT)
 			battmgr->fixed_stable_since = jiffies;
-		if (!qc)
+		if (!qc) {
 			qcom_battmgr_route_delivered(&battmgr->fixed_retry_state);
+			erhai_pd_backoff_clear(&battmgr->pd_reset_backoff);
+		}
 		battmgr->pd_state = PD_ACTIVE;
 		qcom_battmgr_pd_log(battmgr, type);
 		return CHARGE_CTRL_POLL_MS;
