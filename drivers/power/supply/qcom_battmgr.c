@@ -2256,7 +2256,7 @@ static unsigned int qcom_battmgr_pd_update(struct qcom_battmgr *battmgr)
 	struct erhai_probe_status status = {};
 	bool stable, ufcs_active, tail, probe_idle, prefer_pps, dedicated, can_probe, can_probe_pumps;
 	bool serial_source, detached, qc, try_qc, caps_changed, current_changed = false;
-	bool inhibit_applied;
+	bool inhibit_applied, inhibit_stop, suspended;
 	u32 online, type = POWER_SUPPLY_USB_TYPE_UNKNOWN, health, vbat, vbus, ua, real_type;
 	int ret;
 
@@ -2317,19 +2317,37 @@ read_source:
 	/* Process the PHY evidence before the wake and routing decisions.
 	 * Do not transfer evidence across a replacement Type-C partner.
 	 */
+	suspended = READ_ONCE(battmgr->pps_suspended);
 	inhibit_applied = false;
 	if (online && !detached && READ_ONCE(battmgr->inhibit_charge) &&
 	    battmgr->charge_inhibited && !battmgr->charge_error) {
-		/* Release the charging wake source only after both the pump and
-		 * fixed-voltage session have returned control to the firmware.
+		bool pump_was_active = qcom_battmgr_pps_running(battmgr) ||
+			(battmgr->pps_ops &&
+			 battmgr->pps_ops->ufcs_active(battmgr->pps_data)) ||
+			battmgr->serial_probe;
+
+		/* Release the charging wake source once the pump is off and
+		 * charging is disabled. Keep non-QC fixed 9 V PD while awake
+		 * so system load does not drain the battery on a 5 V ceiling,
+		 * and restore 5 V before system sleep or if the connector is
+		 * blocked.
 		 */
-		inhibit_applied = !qcom_battmgr_pps_stop(battmgr, false, "charge inhibited") &&
-			!qcom_battmgr_pd_stop(battmgr, false, "charge inhibited") &&
-			battmgr->buck_enable_applied == 0;
+		ret = qcom_battmgr_pps_stop(battmgr, false, "charge inhibited");
+		if (pump_was_active && !ret)
+			set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
+		inhibit_applied = !ret && battmgr->buck_enable_applied == 0;
 	}
 	status = (struct erhai_probe_status){ .wired_online = online && !detached };
 	if (online && !detached && battmgr->pps_ops)
 		battmgr->pps_ops->probe_status(battmgr->pps_data, &status);
+	if (inhibit_applied &&
+	    (suspended || battmgr->qc_contract || status.connector_blocked)) {
+		const char *reason = status.connector_blocked ? "connector blocked" :
+				     "charge inhibited";
+
+		if (qcom_battmgr_pd_stop(battmgr, false, reason))
+			inhibit_applied = false;
+	}
 	scoped_guard(spinlock_irqsave, &battmgr->notify_lock) {
 		if (test_bit(PD_EVENT_DETACH, &battmgr->pd_events))
 			goto read_source;
@@ -2414,7 +2432,7 @@ read_source:
 		}
 	}
 
-	if (inhibit_applied && READ_ONCE(battmgr->inhibit_charge))
+	if (inhibit_applied && READ_ONCE(battmgr->inhibit_charge) && suspended)
 		return CHARGE_CTRL_POLL_MS;
 
 	power_supply_for_each_psy(&src, qcom_battmgr_pd_source_match);
@@ -2703,12 +2721,20 @@ fixed_contract:
 	if (qcom_battmgr_get_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_HEALTH, &health) ||
 	    qcom_battmgr_get_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_VOLT_NOW, &vbat))
 		return CHARGE_CTRL_POLL_MS;
-	if (battmgr->charge_inhibited || battmgr->charge_policy_hold || battmgr->charge_error ||
-	    battmgr->buck.time_limited ||
+	inhibit_stop = (battmgr->charge_inhibited || battmgr->charge_policy_hold) &&
+		       (qc || suspended || status.connector_blocked);
+	if (inhibit_stop || battmgr->charge_error || battmgr->buck.time_limited ||
 	    (health != POWER_SUPPLY_HEALTH_GOOD && health != POWER_SUPPLY_HEALTH_COOL &&
 	     health != POWER_SUPPLY_HEALTH_WARM) ||
 	    vbat >= (battmgr->pd_restore ? PD_VBAT_STOP_UV : PD_VBAT_START_UV)) {
-		qcom_battmgr_pd_stop(battmgr, false, "battery limit");
+		const char *reason = "battery limit";
+
+		if (inhibit_stop && status.connector_blocked)
+			reason = "connector blocked";
+		else if (inhibit_stop && suspended)
+			reason = READ_ONCE(battmgr->inhibit_charge) ?
+				 "charge inhibited" : "suspend";
+		qcom_battmgr_pd_stop(battmgr, false, reason);
 		set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
 		qcom_battmgr_pd_log(battmgr, type);
 		return CHARGE_CTRL_POLL_MS;
