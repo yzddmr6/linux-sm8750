@@ -478,7 +478,7 @@ config KEYBOARD_TEGRA
 
 config KEYBOARD_ONEPLUS_POGO
 	tristate "OnePlus Pad 2 Pro pogo pin keyboard"
-	depends on SERIAL_DEV_BUS
+	depends on SERIAL_DEV_BUS && POWER_SUPPLY
 	help
 	  Say Y here to enable the keyboard cover with touchpad that attaches
 	  to the OnePlus Pad 2 Pro and the OPPO Pad 4 Pro through their
