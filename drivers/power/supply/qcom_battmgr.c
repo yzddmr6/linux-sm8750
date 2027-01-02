@@ -624,6 +624,8 @@ struct qcom_battmgr {
 	u32 pd_saved_fcc_ua;
 	bool pd_restore_fcc;
 	u32 pd_saved_limit_ua;
+	unsigned int pd_restore_failures;
+	unsigned long pd_restore_retry;
 };
 
 static int __qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data,
@@ -1721,11 +1723,14 @@ static int qcom_battmgr_pd_fcc(struct qcom_battmgr *b)
 	return qcom_battmgr_set_property(b, BATTMGR_BAT_PROPERTY_SET, BATT_CHG_CTRL_LIM, want);
 }
 
-/* Restore the host's previous ICL only after asking the firmware for 5 V. */
+/*
+ * Restore the host's previous ICL after asking the firmware for 5 V, or lift
+ * the 500 mA transition clamp to a bounded fallback if VBUS stays high.
+ */
 static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 			      const char *reason)
 {
-	u32 vbus;
+	u32 vbus = 0, fallback_ua;
 	int ret, err, fcc_err = 0;
 
 	if (battmgr->pd_restore_fcc) {
@@ -1739,8 +1744,13 @@ static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 		if (!ret)
 			battmgr->pd_restore_fcc = false;
 	}
-	if (!battmgr->pd_restore)
+	if (!battmgr->pd_restore) {
+		if (!battmgr->pd_restore_fcc) {
+			battmgr->pd_restore_failures = 0;
+			battmgr->pd_restore_retry = 0;
+		}
 		return fcc_err;
+	}
 
 	battmgr->fixed_exit = reason;
 	err = qcom_battmgr_set_property(battmgr, BATTMGR_USB_PROPERTY_SET,
@@ -1761,9 +1771,28 @@ static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 						USB_INPUT_CURR_LIMIT, battmgr->pd_saved_limit_ua);
 		if (!err || offline)
 			battmgr->pd_restore = false;
+	} else if (ret == -EAGAIN && vbus >= PD_VBUS_RISEN_UV &&
+		   vbus < PD_VBUS_MAX_UV && !READ_ONCE(battmgr->otg_request) &&
+		   battmgr->pd_saved_limit_ua && battmgr->pd_input_limit_ua) {
+		/*
+		 * VBUS stayed at high voltage instead of dropping to 5 V.
+		 * Lift the 500 mA transition clamp to the lesser of the pre-9 V
+		 * and 9 V limits so VSYS does not starve while staying within
+		 * both contracts if firmware drops to 5 V asynchronously.
+		 */
+		fallback_ua = min(battmgr->pd_saved_limit_ua, battmgr->pd_input_limit_ua);
+		err = qcom_battmgr_set_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+						USB_INPUT_CURR_LIMIT, fallback_ua);
+		if (err)
+			dev_warn(battmgr->dev, "PD: restore fallback ICL %u mA failed: %d\n",
+				 fallback_ua / 1000, err);
 	}
 	err = fcc_err ?: ret ?: err;
 	battmgr->pd_state = battmgr->pd_restore || battmgr->pd_restore_fcc ? PD_FAILED : PD_IDLE;
+	if (battmgr->pd_state == PD_IDLE) {
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
+	}
 	battmgr->pd_logged = false;
 	if (err)
 		dev_warn(battmgr->dev, "PD: restore 5 V (%s) failed: %d\n", reason, err);
@@ -2250,6 +2279,28 @@ static bool qcom_battmgr_keep_serial_tail(struct qcom_battmgr *b)
 	return uv >= 2500000;
 }
 
+static bool qcom_battmgr_pd_restore_wait(struct qcom_battmgr *battmgr)
+{
+	u32 vbus;
+	int ret;
+
+	if ((!battmgr->pd_restore && !battmgr->pd_restore_fcc) ||
+	    !battmgr->pd_restore_failures ||
+	    !time_before(jiffies, battmgr->pd_restore_retry))
+		return false;
+	if (!battmgr->pd_restore)
+		return true;
+	ret = qcom_battmgr_get_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					USB_VOLT_NOW, &vbus);
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "PD: read VBUS during restore backoff failed: %d\n",
+				     ret);
+		return true;
+	}
+	return vbus >= PD_VBUS_RISEN_UV;
+}
+
 static unsigned int qcom_battmgr_pd_update(struct qcom_battmgr *battmgr)
 {
 	struct qcom_battmgr_pd_source src = { .battmgr = battmgr };
@@ -2264,6 +2315,8 @@ static unsigned int qcom_battmgr_pd_update(struct qcom_battmgr *battmgr)
 		return PD_POLL_MS;
 	if (test_and_clear_bit(PD_EVENT_SERVICE_RESET, &battmgr->pd_events)) {
 		battmgr->pd_restore_fcc = false;
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
 		battmgr->aicl_done = false;
 		qcom_battmgr_buck_invalidate(battmgr);
 		battmgr->buck.next_sample = jiffies;
@@ -2323,9 +2376,17 @@ read_source:
 		/* Release the charging wake source only after both the pump and
 		 * fixed-voltage session have returned control to the firmware.
 		 */
-		inhibit_applied = !qcom_battmgr_pps_stop(battmgr, false, "charge inhibited") &&
-			!qcom_battmgr_pd_stop(battmgr, false, "charge inhibited") &&
-			battmgr->buck_enable_applied == 0;
+		if (!qcom_battmgr_pps_stop(battmgr, false, "charge inhibited") &&
+		    !qcom_battmgr_pd_restore_wait(battmgr)) {
+			if (qcom_battmgr_pd_stop(battmgr, false, "charge inhibited")) {
+				battmgr->pd_restore_retry =
+					qcom_battmgr_probe_retry(&battmgr->pd_restore_failures);
+			} else {
+				battmgr->pd_restore_failures = 0;
+				battmgr->pd_restore_retry = 0;
+				inhibit_applied = battmgr->buck_enable_applied == 0;
+			}
+		}
 	}
 	status = (struct erhai_probe_status){ .wired_online = online && !detached };
 	if (online && !detached && battmgr->pps_ops)
@@ -2403,6 +2464,8 @@ read_source:
 			return PD_POLL_MS;
 		}
 		battmgr->pd_state = PD_IDLE;
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
 		battmgr->pd_logged = false;
 		set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
 		if (!online) {
@@ -2582,7 +2645,7 @@ read_source:
 		 * would break working fixed power; on idle 5 V the PPS
 		 * engine handles recoverable errors with its own holdoff.
 		 */
-		if (battmgr->pd_state == PD_WAIT)
+		if (battmgr->pd_state == PD_WAIT || battmgr->pd_state == PD_FAILED)
 			goto fixed_contract;
 		if (battmgr->pd_state == PD_ACTIVE &&
 		    (!(status.ready & ERHAI_PPS) ||
@@ -2690,8 +2753,15 @@ fixed_contract:
 
 	if (battmgr->pd_state == PD_FAILED) {
 		if (battmgr->pd_restore_fcc || battmgr->pd_restore) {
-			if (qcom_battmgr_pd_stop(battmgr, false, "pending restore"))
-				return PD_POLL_MS;
+			if (qcom_battmgr_pd_restore_wait(battmgr))
+				return CHARGE_CTRL_POLL_MS;
+			if (qcom_battmgr_pd_stop(battmgr, false, "pending restore")) {
+				battmgr->pd_restore_retry =
+					qcom_battmgr_probe_retry(&battmgr->pd_restore_failures);
+				return CHARGE_CTRL_POLL_MS;
+			}
+			battmgr->pd_restore_failures = 0;
+			battmgr->pd_restore_retry = 0;
 			battmgr->pd_state = PD_FAILED;
 		}
 		if (time_before(jiffies, battmgr->pd_since + msecs_to_jiffies(PD_CONFIG_TIMEOUT_MS)))
