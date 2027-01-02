@@ -1,0 +1,43 @@
+What:		/sys/bus/serial/devices/<serial-dev>/ble_mac
+Date:		January 2027
+KernelVersion:	7.4
+Contact:	linux-input@vger.kernel.org
+Description:
+		Read-only (0400) Bluetooth Low Energy MAC address of the
+		currently attached OnePlus/OPPO magnetic pogo keyboard cover,
+		formatted as uppercase colon-separated hexadecimal bytes
+		(XX:XX:XX:XX:XX:XX) in standard display order.
+
+		Reads return an empty string when no keyboard cover is attached,
+		when the cover identity has not yet been reconfirmed by a sync
+		frame after system resume, or when the attached cover is a
+		pogo-only model without BLE support (all-zero MAC in the sync
+		payload).
+
+		The driver emits a KOBJ_CHANGE uevent on the serial device when
+		a cover attaches, detaches, restarts, is swapped, or confirms
+		its identity on the first sync frame after system resume.
+		Routine keepalive heartbeats do not emit uevents.
+
+What:		/sys/bus/serial/devices/<serial-dev>/host_bt_mac
+Date:		January 2027
+KernelVersion:	7.4
+Contact:	linux-input@vger.kernel.org
+Description:
+		Write-only (0200) attribute to provision the host Bluetooth
+		adapter MAC address to an attached BLE-capable OnePlus/OPPO
+		magnetic pogo keyboard cover over command 0x3a/0x0d.
+
+		Accepts a colon-separated 6-byte hexadecimal address
+		(XX:XX:XX:XX:XX:XX) in standard display order, with optional
+		leading or trailing whitespace. All-zero (00:00:00:00:00:00)
+		and all-ones (FF:FF:FF:FF:FF:FF) addresses are rejected with
+		-EINVAL; valid BLE random static addresses with an odd most
+		significant byte are accepted.
+
+		Returns -ENODEV if no cover is attached, -EAGAIN while waiting
+		for a MAC-bearing 0x2f sync frame to confirm cover identity
+		(on initial attach or after system resume), -EOPNOTSUPP if the
+		attached cover does not support BLE, -EIO on serial write or
+		echo failure, -ETIMEDOUT if the cover does not reply, or
+		-EPROTO if the cover reply does not acknowledge acceptance.

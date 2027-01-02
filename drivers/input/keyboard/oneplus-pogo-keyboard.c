@@ -27,24 +27,31 @@
  */
 
 #include <linux/bits.h>
+#include <linux/build_bug.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hex.h>
+#include <linux/if_ether.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
+#include <linux/kobject.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -78,14 +85,18 @@
 #define POGO_KB_CMD_SYNC		0x2f
 #define POGO_KB_CMD_PASSTHROUGH		0x38
 #define POGO_KB_CMD_GENERAL		0x3a
+#define POGO_KB_CMD_GENERAL_REPLY	0x3b
 
 /* data[0] and data[1] of POGO_KB_CMD_SYNC */
 #define POGO_KB_SYNC_POWER_ON		0x01
 #define POGO_KB_SYNC_HEARTBEAT		0x05
 #define POGO_KB_SYNC_FORMAT		0x02
 #define POGO_KB_STATUS_CAPSLOCK		BIT(0)
+#define POGO_KB_MAC_LEN			6
 
 #define POGO_KB_GENERAL_SLEEP		0x02
+#define POGO_KB_GENERAL_HOST_MAC	0x0d
+#define POGO_KB_GENERAL_BATTERY		0x0e
 #define POGO_KB_PASSTHROUGH_VERSION	0x08
 
 /* Attach detection, supply off: sample period, samples to attach, to give up */
@@ -145,6 +156,14 @@ static const struct pogo_kb_model pogo_kb_models[] = {
 static const struct pogo_kb_model pogo_kb_model_unknown = {
 	"Pogo Pin Keyboard", "Pogo Pin Keyboard Touchpad"
 };
+
+static const struct pogo_kb_model *pogo_kb_model_for_brand(u8 brand)
+{
+	if (brand && brand <= ARRAY_SIZE(pogo_kb_models))
+		return &pogo_kb_models[brand - 1];
+
+	return &pogo_kb_model_unknown;
+}
 
 static const unsigned char pogo_kb_hid_keys[256] = {
 	  0,   0,   0,   0,  30,  48,  46,  32,  18,  33,  34,  35,  23,  36,  37,  38,
@@ -250,6 +269,9 @@ struct pogo_kb {
 	struct delayed_work poll_work;
 	struct work_struct attach_work;
 	struct work_struct led_work;
+	struct work_struct uevent_work;
+	struct work_struct psy_work;
+	struct power_supply *psy;
 
 	/* Receive path: parser, input devices and the transfer in flight */
 	spinlock_t rx_lock;
@@ -259,6 +281,13 @@ struct pogo_kb {
 	unsigned long last_rx;
 	bool heartbeat_seen;
 	bool wake_pending;
+	bool attached;
+	bool sync_confirmed;
+	bool suspended;
+	u8 ble_mac[POGO_KB_MAC_LEN];
+	s8 ble_supported;
+	int bat_percent;
+	u8 bat_state;
 	u8 brand;
 	struct input_dev *kbd;
 	struct input_dev *tp;
@@ -489,40 +518,103 @@ static void pogo_kb_release_all(struct pogo_kb *kb)
 	pogo_kb_release_touches(kb);
 }
 
+static bool pogo_kb_update_identity(struct pogo_kb *kb, const u8 *mac)
+{
+	s8 ble;
+	bool swapped;
+
+	ble = !mem_is_zero(mac, POGO_KB_MAC_LEN);
+	swapped = kb->ble_supported >= 0 &&
+		  (kb->ble_supported != ble ||
+		   (ble && memcmp(kb->ble_mac, mac, POGO_KB_MAC_LEN)));
+
+	kb->ble_supported = ble;
+	if (ble)
+		memcpy(kb->ble_mac, mac, POGO_KB_MAC_LEN);
+	else
+		memset(kb->ble_mac, 0, POGO_KB_MAC_LEN);
+
+	return swapped;
+}
+
 static void pogo_kb_rx_sync(struct pogo_kb *kb, const u8 *data, u8 len)
 {
-	bool heartbeat;
+	bool power_on, heartbeat, newly_confirmed = false, swapped = false;
+	const u8 *mac = NULL;
 
-	if (len < 3)
+	if (len < 3 || kb->suspended)
 		return;
 
-	heartbeat = data[0] == POGO_KB_SYNC_HEARTBEAT && data[1] == POGO_KB_SYNC_FORMAT;
+	power_on = data[0] == POGO_KB_SYNC_POWER_ON &&
+		   data[1] == POGO_KB_SYNC_FORMAT;
+	heartbeat = data[0] == POGO_KB_SYNC_HEARTBEAT &&
+		    data[1] == POGO_KB_SYNC_FORMAT;
+
+	if (power_on && len >= 3 + POGO_KB_MAC_LEN)
+		mac = &data[3];
+	else if (heartbeat && len >= 4 + POGO_KB_MAC_LEN)
+		mac = &data[4];
 
 	if (!kb->kbd) {
 		/* Any sync packet announces a powered keyboard */
-		if (data[0] == POGO_KB_SYNC_POWER_ON && data[1] == POGO_KB_SYNC_FORMAT)
+		if (power_on)
 			kb->brand = data[2];
 		else if (heartbeat && len >= 4)
 			kb->brand = data[3];
+		if (mac) {
+			pogo_kb_update_identity(kb, mac);
+			kb->sync_confirmed = true;
+		}
 		kb->wake_pending = true;
 		queue_work(system_freezable_wq, &kb->attach_work);
 		return;
 	}
 
-	if (data[0] == POGO_KB_SYNC_POWER_ON && data[1] == POGO_KB_SYNC_FORMAT) {
+	if (!power_on && !heartbeat)
+		return;
+
+	if (mac) {
+		newly_confirmed = !kb->sync_confirmed;
+		swapped = pogo_kb_update_identity(kb, mac);
+		kb->sync_confirmed = true;
+	}
+
+	if (swapped) {
+		if (power_on)
+			kb->brand = data[2];
+		else
+			kb->brand = data[3];
+		kb->bat_percent = -1;
+		kb->bat_state = 0;
+		dev_info(kb->dev, "keyboard cover swapped\n");
+		pogo_kb_release_all(kb);
+		queue_work(system_freezable_wq, &kb->psy_work);
+	}
+
+	if (newly_confirmed && !swapped && kb->bat_percent >= 0)
+		queue_work(system_freezable_wq, &kb->psy_work);
+
+	if (power_on) {
 		/* Initial sync repeats until the host sends its awake state. */
 		if (kb->heartbeat_seen) {
 			kb->heartbeat_seen = false;
 			kb->wake_pending = true;
+			if (!mac)
+				kb->sync_confirmed = false;
+			kb->bat_percent = -1;
+			kb->bat_state = 0;
 			dev_dbg(kb->dev, "keyboard restarted\n");
-			pogo_kb_release_all(kb);
+			if (!swapped)
+				pogo_kb_release_all(kb);
 			queue_work(system_freezable_wq, &kb->attach_work);
+		} else if (swapped || newly_confirmed) {
+			queue_work(system_freezable_wq, &kb->uevent_work);
 		}
 		return;
 	}
 
-	if (!heartbeat)
-		return;
+	if (swapped || newly_confirmed)
+		queue_work(system_freezable_wq, &kb->uevent_work);
 
 	kb->heartbeat_seen = true;
 
@@ -541,6 +633,30 @@ static void pogo_kb_rx_sync(struct pogo_kb *kb, const u8 *data, u8 len)
 	    time_after(jiffies, READ_ONCE(kb->led_sent) +
 				msecs_to_jiffies(POGO_KB_LED_RESYNC_MS)))
 		queue_work(system_freezable_wq, &kb->led_work);
+}
+
+static void pogo_kb_rx_general_reply(struct pogo_kb *kb, const u8 *data, u8 len)
+{
+	u8 percent, state;
+
+	if (len < 4 || data[0] != POGO_KB_GENERAL_BATTERY || data[1] != 0x02)
+		return;
+
+	percent = data[2];
+	state = data[3];
+	if (percent > 100)
+		return;
+
+	if (kb->suspended || !kb->attached || !kb->sync_confirmed ||
+	    kb->ble_supported != 1)
+		return;
+
+	if (kb->bat_percent == percent && kb->bat_state == state)
+		return;
+
+	kb->bat_percent = percent;
+	kb->bat_state = state;
+	queue_work(system_freezable_wq, &kb->psy_work);
 }
 
 static void pogo_kb_rx_frame(struct pogo_kb *kb, const u8 *frame, unsigned int len)
@@ -600,6 +716,9 @@ static void pogo_kb_rx_frame(struct pogo_kb *kb, const u8 *frame, unsigned int l
 		break;
 	case POGO_KB_CMD_SYNC:
 		pogo_kb_rx_sync(kb, data, data_len);
+		break;
+	case POGO_KB_CMD_GENERAL_REPLY:
+		pogo_kb_rx_general_reply(kb, data, data_len);
 		break;
 	default:
 		dev_dbg_ratelimited(kb->dev, "ignoring command %#x\n", cmd);
@@ -757,6 +876,33 @@ static int pogo_kb_set_awake(struct pogo_kb *kb, bool awake)
 	return 0;
 }
 
+static int pogo_kb_send_host_bt_mac(struct pogo_kb *kb,
+				    const u8 mac[POGO_KB_MAC_LEN])
+{
+	u8 data[2 + POGO_KB_MAC_LEN];
+	unsigned int i;
+	int ret;
+
+	static_assert(POGO_KB_MAC_LEN == ETH_ALEN);
+	static_assert(sizeof(data) <= POGO_KB_TX_MAX_DATA);
+
+	data[0] = POGO_KB_GENERAL_HOST_MAC;
+	data[1] = POGO_KB_MAC_LEN;
+	for (i = 0; i < POGO_KB_MAC_LEN; i++)
+		data[2 + i] = mac[POGO_KB_MAC_LEN - 1 - i];
+
+	ret = pogo_kb_xfer(kb, POGO_KB_CMD_GENERAL, data, sizeof(data), true);
+	if (ret)
+		return ret;
+
+	/* POGO_KB_GENERAL_HOST_MAC, 0x01, 0x01 for accepted */
+	if (kb->reply_len != 3 || kb->reply[0] != POGO_KB_GENERAL_HOST_MAC ||
+	    kb->reply[1] != 0x01 || kb->reply[2] != 0x01)
+		return -EPROTO;
+
+	return 0;
+}
+
 static void pogo_kb_log_version(struct pogo_kb *kb)
 {
 	static const u8 data[] = { POGO_KB_PASSTHROUGH_VERSION, 0x01, 0x01 };
@@ -792,13 +938,10 @@ static int pogo_kb_event(struct input_dev *input, unsigned int type,
 
 static int pogo_kb_register_inputs(struct pogo_kb *kb, u8 brand)
 {
-	const struct pogo_kb_model *model = &pogo_kb_model_unknown;
+	const struct pogo_kb_model *model = pogo_kb_model_for_brand(brand);
 	struct input_dev *kbd, *tp;
 	unsigned int i;
 	int ret;
-
-	if (brand && brand <= ARRAY_SIZE(pogo_kb_models))
-		model = &pogo_kb_models[brand - 1];
 
 	kbd = input_allocate_device();
 	if (!kbd)
@@ -868,6 +1011,7 @@ static int pogo_kb_register_inputs(struct pogo_kb *kb, u8 brand)
 	kb->tp_rx_err = false;
 	kb->kbd = kbd;
 	kb->tp = tp;
+	kb->attached = true;
 	spin_unlock(&kb->rx_lock);
 
 	dev_info(kb->dev, "%s attached\n", model->keyboard);
@@ -879,6 +1023,104 @@ err_free_tp:
 err_free_kbd:
 	input_free_device(kbd);
 	return ret;
+}
+
+static const enum power_supply_property pogo_kb_psy_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_SCOPE,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+};
+
+/*
+ * Decode the cover's battery power state byte according to Bluetooth SIG
+ * GATT characteristic 0x2A1A (Battery Power State): bits 5:4 encode charging
+ * state (2 = not charging, 3 = charging) and bits 3:2 encode discharging
+ * state (3 = discharging). Discharging takes precedence over FULL.
+ */
+static int pogo_kb_battery_status(int percent, u8 state)
+{
+	u8 charging = (state >> 4) & 0x3;
+	u8 discharging = (state >> 2) & 0x3;
+
+	if (percent < 0)
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	if (charging == 3)
+		return POWER_SUPPLY_STATUS_CHARGING;
+	if (discharging == 3)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (percent == 100 && charging == 2)
+		return POWER_SUPPLY_STATUS_FULL;
+	if (charging == 2)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+
+	return POWER_SUPPLY_STATUS_UNKNOWN;
+}
+
+static int pogo_kb_psy_get_property(struct power_supply *psy,
+				    enum power_supply_property psp,
+				    union power_supply_propval *val)
+{
+	struct pogo_kb *kb = power_supply_get_drvdata(psy);
+	bool attached, sync_confirmed;
+	s8 ble_supported;
+	int percent;
+	u8 state, brand;
+
+	spin_lock(&kb->rx_lock);
+	attached = kb->attached;
+	sync_confirmed = kb->sync_confirmed;
+	ble_supported = kb->ble_supported;
+	percent = kb->bat_percent;
+	state = kb->bat_state;
+	brand = kb->brand;
+	spin_unlock(&kb->rx_lock);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		val->intval = pogo_kb_battery_status(sync_confirmed ? percent : -1,
+						     state);
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		if (!sync_confirmed || percent < 0)
+			return -ENODATA;
+		val->intval = percent;
+		return 0;
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = attached && ble_supported == 1;
+		return 0;
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = attached && sync_confirmed && ble_supported == 1;
+		return 0;
+	case POWER_SUPPLY_PROP_SCOPE:
+		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
+		return 0;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = pogo_kb_model_for_brand(brand)->keyboard;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc pogo_kb_psy_desc = {
+	.name = "oneplus-pogo-keyboard",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = pogo_kb_psy_props,
+	.num_properties = ARRAY_SIZE(pogo_kb_psy_props),
+	.get_property = pogo_kb_psy_get_property,
+};
+
+static void pogo_kb_unregister_psy(struct pogo_kb *kb)
+{
+	lockdep_assert_held(&kb->lock);
+
+	if (kb->psy) {
+		power_supply_unregister(kb->psy);
+		kb->psy = NULL;
+	}
 }
 
 static void pogo_kb_unregister_inputs(struct pogo_kb *kb)
@@ -941,8 +1183,20 @@ static void pogo_kb_enter_recheck(struct pogo_kb *kb)
 
 static void pogo_kb_power_down(struct pogo_kb *kb)
 {
+	bool was_attached;
 	int ret;
 
+	spin_lock(&kb->rx_lock);
+	was_attached = kb->attached;
+	kb->attached = false;
+	kb->sync_confirmed = false;
+	kb->ble_supported = -1;
+	kb->bat_percent = -1;
+	kb->bat_state = 0;
+	memset(kb->ble_mac, 0, sizeof(kb->ble_mac));
+	spin_unlock(&kb->rx_lock);
+
+	pogo_kb_unregister_psy(kb);
 	pogo_kb_unregister_inputs(kb);
 
 	ret = regulator_disable(kb->vdd);
@@ -951,6 +1205,9 @@ static void pogo_kb_power_down(struct pogo_kb *kb)
 
 	gpiod_set_value_cansleep(kb->tx_en, 0);
 	serdev_device_close(kb->serdev);
+
+	if (was_attached)
+		queue_work(system_freezable_wq, &kb->uevent_work);
 }
 
 static void pogo_kb_power_up(struct pogo_kb *kb)
@@ -977,6 +1234,12 @@ static void pogo_kb_power_up(struct pogo_kb *kb)
 	kb->rx_sync = 0;
 	kb->heartbeat_seen = false;
 	kb->wake_pending = false;
+	kb->attached = false;
+	kb->sync_confirmed = false;
+	kb->ble_supported = -1;
+	kb->bat_percent = -1;
+	kb->bat_state = 0;
+	memset(kb->ble_mac, 0, sizeof(kb->ble_mac));
 	kb->tp_rx_err = false;
 	spin_unlock(&kb->rx_lock);
 
@@ -1078,6 +1341,8 @@ static void pogo_kb_poll_work(struct work_struct *work)
 static void pogo_kb_attach_work(struct work_struct *work)
 {
 	struct pogo_kb *kb = container_of(work, struct pogo_kb, attach_work);
+	bool newly_attached = false;
+	bool wake;
 	u8 brand;
 	int ret;
 
@@ -1107,22 +1372,144 @@ static void pogo_kb_attach_work(struct work_struct *work)
 	WRITE_ONCE(kb->led_sent,
 		   kb->grace_start - msecs_to_jiffies(POGO_KB_LED_RESYNC_MS));
 	pogo_kb_log_version(kb);
+	newly_attached = true;
 wake:
 	spin_lock(&kb->rx_lock);
-	if (!kb->wake_pending) {
-		spin_unlock(&kb->rx_lock);
-		goto out;
-	}
+	wake = kb->wake_pending;
 	kb->wake_pending = false;
 	spin_unlock(&kb->rx_lock);
 
-	/* Finish the MCU's sync phase, including a restart without power loss. */
-	ret = pogo_kb_set_awake(kb, true);
-	if (ret)
-		dev_warn(kb->dev, "keyboard did not confirm wake-up: %d\n", ret);
+	if (wake) {
+		/* Finish the MCU's sync phase, including a restart without power loss. */
+		ret = pogo_kb_set_awake(kb, true);
+		if (ret)
+			dev_warn(kb->dev, "keyboard did not confirm wake-up: %d\n", ret);
+	}
+
+	if (newly_attached || wake)
+		queue_work(system_freezable_wq, &kb->uevent_work);
 out:
 	mutex_unlock(&kb->lock);
 }
+
+static void pogo_kb_psy_work(struct work_struct *work)
+{
+	struct pogo_kb *kb = container_of(work, struct pogo_kb, psy_work);
+	struct power_supply_config cfg = { .drv_data = kb };
+	struct input_dev *kbd;
+	struct power_supply *psy;
+	bool ble_active, has_reading;
+
+	mutex_lock(&kb->lock);
+
+	spin_lock(&kb->rx_lock);
+	kbd = kb->kbd;
+	ble_active = kb->attached && kb->ble_supported == 1;
+	has_reading = kb->sync_confirmed && kb->bat_percent >= 0;
+	spin_unlock(&kb->rx_lock);
+
+	if (kb->state != POGO_KB_CONNECTED || !kbd || !ble_active) {
+		pogo_kb_unregister_psy(kb);
+		goto out;
+	}
+
+	if (!kb->psy) {
+		if (!has_reading)
+			goto out;
+		psy = power_supply_register(&kbd->dev, &pogo_kb_psy_desc, &cfg);
+		if (IS_ERR(psy))
+			dev_warn(kb->dev, "failed to register battery supply: %ld\n",
+				 PTR_ERR(psy));
+		else
+			kb->psy = psy;
+	} else {
+		power_supply_changed(kb->psy);
+	}
+
+out:
+	mutex_unlock(&kb->lock);
+}
+
+static void pogo_kb_uevent_work(struct work_struct *work)
+{
+	struct pogo_kb *kb = container_of(work, struct pogo_kb, uevent_work);
+
+	kobject_uevent(&kb->dev->kobj, KOBJ_CHANGE);
+}
+
+static ssize_t ble_mac_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct pogo_kb *kb = dev_get_drvdata(dev);
+	u8 mac[POGO_KB_MAC_LEN];
+	bool valid;
+
+	spin_lock(&kb->rx_lock);
+	valid = kb->attached && kb->sync_confirmed && kb->ble_supported == 1;
+	if (valid)
+		memcpy(mac, kb->ble_mac, sizeof(mac));
+	spin_unlock(&kb->rx_lock);
+
+	if (!valid)
+		return 0;
+
+	return sysfs_emit(buf, "%pMRU\n", mac);
+}
+static DEVICE_ATTR_ADMIN_RO(ble_mac);
+
+static ssize_t host_bt_mac_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct pogo_kb *kb = dev_get_drvdata(dev);
+	const char *p = skip_spaces(buf);
+	size_t len = count - (p - buf);
+	u8 mac[POGO_KB_MAC_LEN];
+	bool attached, sync_confirmed;
+	s8 ble_supported;
+	int ret;
+
+	while (len && (p[len - 1] == '\0' || isspace((unsigned char)p[len - 1])))
+		len--;
+
+	if (len != MAC_ADDR_STR_LEN || !mac_pton(p, mac))
+		return -EINVAL;
+
+	/* Reject BDADDR_ANY and BDADDR_NONE; allow odd-MSB BLE random static addresses */
+	if (mem_is_zero(mac, sizeof(mac)) || !memchr_inv(mac, 0xff, sizeof(mac)))
+		return -EINVAL;
+
+	ret = mutex_lock_interruptible(&kb->lock);
+	if (ret)
+		return ret;
+
+	spin_lock(&kb->rx_lock);
+	attached = kb->attached;
+	sync_confirmed = kb->sync_confirmed;
+	ble_supported = kb->ble_supported;
+	spin_unlock(&kb->rx_lock);
+
+	if (kb->state != POGO_KB_CONNECTED || !attached)
+		ret = -ENODEV;
+	else if (!sync_confirmed)
+		ret = -EAGAIN;
+	else if (ble_supported != 1)
+		ret = -EOPNOTSUPP;
+	else
+		ret = pogo_kb_send_host_bt_mac(kb, mac);
+
+	mutex_unlock(&kb->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(host_bt_mac);
+
+static struct attribute *pogo_kb_attrs[] = {
+	&dev_attr_ble_mac.attr,
+	&dev_attr_host_bt_mac.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(pogo_kb);
 
 static void pogo_kb_led_work(struct work_struct *work)
 {
@@ -1178,12 +1565,16 @@ static int pogo_kb_probe(struct serdev_device *serdev)
 	kb->serdev = serdev;
 	kb->dev = dev;
 	kb->state = POGO_KB_IDLE;
+	kb->ble_supported = -1;
+	kb->bat_percent = -1;
 	spin_lock_init(&kb->rx_lock);
 	init_completion(&kb->echo_done);
 	init_completion(&kb->reply_done);
 	INIT_DELAYED_WORK(&kb->poll_work, pogo_kb_poll_work);
 	INIT_WORK(&kb->attach_work, pogo_kb_attach_work);
 	INIT_WORK(&kb->led_work, pogo_kb_led_work);
+	INIT_WORK(&kb->uevent_work, pogo_kb_uevent_work);
+	INIT_WORK(&kb->psy_work, pogo_kb_psy_work);
 
 	ret = devm_mutex_init(dev, &kb->lock);
 	if (ret)
@@ -1250,6 +1641,8 @@ static void pogo_kb_remove(struct serdev_device *serdev)
 	disable_delayed_work_sync(&kb->poll_work);
 	disable_work_sync(&kb->attach_work);
 	disable_work_sync(&kb->led_work);
+	disable_work_sync(&kb->uevent_work);
+	disable_work_sync(&kb->psy_work);
 
 	mutex_lock(&kb->lock);
 	if (kb->state == POGO_KB_POWERED || kb->state == POGO_KB_CONNECTED)
@@ -1274,6 +1667,10 @@ static int pogo_kb_suspend(struct device *dev)
 		ret = pogo_kb_set_awake(kb, false);
 		if (ret)
 			dev_warn(dev, "keyboard did not confirm sleep: %d\n", ret);
+		spin_lock(&kb->rx_lock);
+		kb->suspended = true;
+		kb->sync_confirmed = false;
+		spin_unlock(&kb->rx_lock);
 		break;
 	case POGO_KB_POWERED:
 		pogo_kb_power_down(kb);
@@ -1293,6 +1690,9 @@ static int pogo_kb_suspend(struct device *dev)
 
 	mutex_unlock(&kb->lock);
 
+	cancel_work_sync(&kb->uevent_work);
+	cancel_work_sync(&kb->psy_work);
+
 	return 0;
 }
 
@@ -1302,6 +1702,10 @@ static int pogo_kb_resume(struct device *dev)
 	int ret;
 
 	mutex_lock(&kb->lock);
+
+	spin_lock(&kb->rx_lock);
+	kb->suspended = false;
+	spin_unlock(&kb->rx_lock);
 
 	if (kb->irq_wake) {
 		disable_irq_wake(kb->irq);
@@ -1344,6 +1748,7 @@ static struct serdev_device_driver pogo_kb_driver = {
 	.remove = pogo_kb_remove,
 	.driver = {
 		.name = "oneplus-pogo-keyboard",
+		.dev_groups = pogo_kb_groups,
 		.of_match_table = pogo_kb_of_match,
 		.pm = pm_sleep_ptr(&pogo_kb_pm_ops),
 	},
